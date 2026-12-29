@@ -42,14 +42,13 @@ CREATE TABLE IF NOT EXISTS projects (
   detail TEXT NOT NULL,
   poll_selection TEXT,
   settings TEXT,
-  slot INTEGER,
+  slot INTEGER CHECK (slot IN (1, 2, 3, 4, 5)),
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-  UNIQUE(user_id, configuration)
+  CONSTRAINT projects_user_slot_v2 UNIQUE(user_id, slot)
 );
 
 CREATE INDEX IF NOT EXISTS projects_user_updated_at ON projects(user_id, updated_at DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS projects_user_slot ON projects(user_id, slot);
 
 CREATE TABLE IF NOT EXISTS settings_slots (
   user_id TEXT NOT NULL,
@@ -63,7 +62,8 @@ CREATE TABLE IF NOT EXISTS settings_slots (
 CREATE TABLE IF NOT EXISTS user_settings_preferences (
   user_id TEXT PRIMARY KEY,
   selected_slot INTEGER NOT NULL DEFAULT 0,
-  always_use INTEGER NOT NULL DEFAULT 0
+  always_use INTEGER NOT NULL DEFAULT 0,
+  keep_current_settings INTEGER NOT NULL DEFAULT 0 CHECK (keep_current_settings IN (0, 1) AND (keep_current_settings = 0 OR always_use = 0))
 );
 
 CREATE TABLE IF NOT EXISTS admin_passkeys (

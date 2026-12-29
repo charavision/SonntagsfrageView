@@ -7,7 +7,7 @@ const PARTY_META = {
   "AfD": { color: "var(--afd)", glow: "#58b5ff", label: "AfD" },
   "BSW": { color: "var(--bsw)", glow: "#e05282", label: "BSW" },
   "FW": { color: "var(--fw)", glow: "#ffb25e", label: "FW" },
-  "Sonstige": { color: "var(--sonstige)", glow: "#d9e0e8", label: "Sonstiges" }
+  "Sonstige": { color: "var(--sonstige)", glow: "#d9e0e8", label: "Sonstige" }
 };
 const OTHER_PARTIES = {
   "Piraten": { color: "#e76f00", label: "Piraten" },
@@ -102,8 +102,9 @@ function syncUiColorControls() {
     document.querySelector(`#ui-${name}`).value = String(value);
     document.querySelector(`#ui-${name}-value`).textContent = `${value > 0 ? "+" : ""}${value} %`;
   }
-  document.querySelector("#chart-scroll").style.filter = displayColorFilter();
-  document.querySelectorAll(".preview-sheet").forEach(sheet => { sheet.style.filter = displayColorFilter(); });
+  const filter = displayColorFilter();
+  document.documentElement.style.setProperty("--chart-color-filter", filter);
+  document.querySelectorAll(".preview-sheet").forEach(sheet => { sheet.style.filter = filter; });
 }
 const barStyleOptions = [["neon", "Neon"], ["matt", "Matt"], ["hell", "Hell"]];
 function setBarStyle(value) {
@@ -181,6 +182,8 @@ function applyViewMode() {
 }
 
 function updateComparisonButtons() {
+  document.querySelector("#party-toggle").textContent = state.parties.size === Object.keys(PARTY_META).length ? "Alle abwählen" : "Alle auswählen";
+  document.querySelector("#region-toggle").textContent = state.regions.size === state.data?.regions.length ? "Nur Bundestag" : "Alle auswählen";
   document.querySelectorAll(".cluster-mode-button").forEach(button => {
     const active = button.dataset.group === state.groupBy;
     button.classList.toggle("active", active);
@@ -317,6 +320,7 @@ function base62Encode(value) { let text = ""; do { text = CODE_ALPHABET[Number(v
 function base62Decode(text) { return [...text].reduce((value, char) => { const digit = CODE_ALPHABET.indexOf(char); if (digit < 0) throw new Error("Ungültiger Code"); return value * 62n + BigInt(digit); }, 0n); }
 const CONFIG_DATE_EPOCH = Date.UTC(1996, 0, 1);
 const CONFIG_DATE_RADIX = 16384n;
+const CONFIG_LAST_DAY = new Date(CONFIG_DATE_EPOCH + (Number(CONFIG_DATE_RADIX) - 2) * 86400000).toISOString().slice(0, 10);
 function encodeCalendarConfiguration(force = false) {
   if (!force && state.pollTimeMode === "current" && !state.pollDateLabels.some(Boolean)) return "";
   let payload = BigInt({ current: 0, free: 1, from: 2 }[state.pollTimeMode] ?? 0);
@@ -337,9 +341,40 @@ function decodeCalendarConfiguration(encoded) {
     payload /= CONFIG_DATE_RADIX;
     if (days > 0) dates[index] = new Date(CONFIG_DATE_EPOCH + (days - 1) * 86400000).toISOString().slice(0, 10);
   }
-  const mode = ["current", "free", "from"][Number(payload)] || (Boolean(payload % 2n) ? "free" : "current");
+  const mode = ["current", "free", "from"][Number(payload)];
+  if (!mode) throw new Error("Ungültige Kalenderauswahl.");
   return { enabled: mode !== "current", mode, dates };
 }
+// Keep legacy codes unchanged unless extra fields are needed. A dot cannot
+// occur in base62, so the calendar suffix stays unambiguous.
+const PROJECT_CODE_PATTERN = /^[0-9A-Za-z]{13,32}(?:\.[0-9A-Za-z_-]{1,512})?$/;
+function encodeProjectExtras(selection = savedPollSelection(), format = document.querySelector("#export-format").value || "pdf") {
+  const client = selection.sourceMode === "client";
+  const source = selection.sourceValue || "";
+  const ranks = [0, 1, 2].map(slot => selection.mode === "free" && !selection.dateLabels?.[slot]
+    ? (selection.rankOverrides?.[slot] ?? slot) : slot);
+  const overrides = ranks.some((rank, slot) => rank !== slot) ? ranks : null;
+  if (!client && !source && format === "pdf" && !overrides) return "";
+  const bytes = new TextEncoder().encode(JSON.stringify([1, Number(client), source, format, overrides]));
+  if (bytes.length > 384) throw new Error("Die Quellenangabe ist für einen Projektcode zu lang.");
+  return "." + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function decodeProjectExtras(encoded) {
+  if (!encoded) return { sourceMode: "institute", sourceValue: "", rankOverrides: [0, 1, 2] };
+  try {
+    const bytes = Uint8Array.from(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")), char => char.charCodeAt(0));
+    const fields = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    const [version, client, source, format, ranks] = fields;
+    if (!Array.isArray(fields) || fields.length !== 5 || version !== 1 || ![0, 1].includes(client)
+      || typeof source !== "string" || !SETTINGS_ENUMS.exportFormat.includes(format)
+      || !(ranks === null || (Array.isArray(ranks) && ranks.length === 3 && ranks.every(rank => Number.isSafeInteger(rank) && rank >= 0)))) throw new Error();
+    return { sourceMode: client ? "client" : "institute", sourceValue: source, exportFormat: format, rankOverrides: ranks || [0, 1, 2] };
+  } catch {
+    throw new Error("Der Zusatz im Projektcode ist ungültig.");
+  }
+}
+
 function configurationCode() {
   const partyUniverse = Object.keys(PARTY_META);
   const partyCount = orderedChoiceCount(partyUniverse.length);
@@ -372,7 +407,7 @@ function configurationCode() {
   const outputWidthBits = (state.outputBarWidth === "adapted" ? 1n : 0n) << 53n;
   value += (mode + remainingPartyBits + brightStyleBits + noPartiesBits + otherPartyBits + toneBits + themeBits + outputWidthBits) * orderedChoiceCount(state.data.regions.length) * partyCount * 7n;
   // The eight-character calendar suffix also disambiguates longer color-adjustment codes.
-  return base62Encode(value) + encodeCalendarConfiguration(toneBits !== 0n || themeBits !== 0n || outputWidthBits !== 0n);
+  return base62Encode(value) + encodeCalendarConfiguration(toneBits !== 0n || themeBits !== 0n || outputWidthBits !== 0n) + encodeProjectExtras();
 }
 
 function updateConfigurationCode() {
@@ -436,7 +471,7 @@ function buildControls() {
         state.regions.add(region);
         input.checked = true;
       }
-      updatePollOptions(true);
+      updatePollOptions();
       render();
     });
   });
@@ -496,7 +531,6 @@ function buildControls() {
     const select = state.parties.size !== Object.keys(PARTY_META).length;
     state.parties = new Set(select ? Object.keys(PARTY_META) : []);
     els.parties.querySelectorAll('input[name="party"]').forEach(input => input.checked = select);
-    event.currentTarget.textContent = select ? "Alle abwählen" : "Alle auswählen";
     render();
   });
   document.querySelector("#region-toggle").addEventListener("click", event => {
@@ -504,8 +538,7 @@ function buildControls() {
     const selectAll = state.regions.size !== state.data.regions.length;
     state.regions = new Set(selectAll ? state.data.regions : ["Bundestag"]);
     inputs.forEach(input => input.checked = state.regions.has(input.value));
-    event.currentTarget.textContent = selectAll ? "Nur Bundestag" : "Alle auswählen";
-    updatePollOptions(true);
+    updatePollOptions();
     render();
   });
   document.querySelectorAll("[data-poll-source-mode]").forEach(button => {
@@ -518,13 +551,13 @@ function buildControls() {
         item.setAttribute("aria-pressed", String(active));
       });
       updatePollSourceSelect();
-      updatePollOptions(true);
+      updatePollOptions();
       render();
     });
   });
   document.querySelector("#poll-source-select")?.addEventListener("change", event => {
     state.pollSourceValue = event.currentTarget.value;
-    updatePollOptions(true);
+    updatePollOptions();
     render();
   });
   updatePollSourceSelect();
@@ -536,7 +569,7 @@ function setPollTimeMode(mode) {
   const picker = document.querySelector(".poll-picker");
   picker?.classList.toggle("date-mode", state.pollDateMode);
   picker?.setAttribute("data-poll-time-mode", state.pollTimeMode);
-  document.querySelectorAll("[data-poll-time-mode]").forEach(button => {
+  document.querySelectorAll("button[data-poll-time-mode]").forEach(button => {
     if (button.tagName !== "BUTTON") return;
     const active = button.dataset.pollTimeMode === state.pollTimeMode;
     button.classList.toggle("active", active);
@@ -574,10 +607,22 @@ function pollSourceIdentity(value, mode = state.pollSourceMode) {
   return { key: normalized, label: labels.get(normalized) || original.replace(/\s*\*+\s*$/g, "") };
 }
 
+// Poll arrays are replaced on a data refresh. Keep only the current filter
+// for each array, including the mapping to the original row numbers.
+const pollFilterCache = new WeakMap();
 function selectablePollEntries(region) {
-  const polls = state.data?.polls?.[region] || [];
+  const polls = state.data?.polls?.[region];
+  if (!polls) return [];
   const key = state.pollSourceMode === "client" ? "client" : "institute";
-  return polls.map((poll, sourceRank) => ({ poll, sourceRank })).filter(({ poll }) => !state.pollSourceValue || pollSourceIdentity(poll[key]).key === state.pollSourceValue);
+  const source = state.pollSourceValue;
+  const cached = pollFilterCache.get(polls);
+  if (cached?.key === key && cached.source === source) return cached.entries;
+  const entries = [];
+  polls.forEach((poll, sourceRank) => {
+    if (!source || pollSourceIdentity(poll[key]).key === source) entries.push({ poll, sourceRank });
+  });
+  pollFilterCache.set(polls, { key, source, entries });
+  return entries;
 }
 
 function pollSourceValues() {
@@ -596,7 +641,8 @@ function updatePollSourceSelect() {
   const values = pollSourceValues();
   if (state.pollSourceValue && !values.some(item => item.value === state.pollSourceValue)) {
     const migrated = pollSourceIdentity(state.pollSourceValue).key;
-    state.pollSourceValue = values.some(item => item.value === migrated) ? migrated : "";
+    if (values.some(item => item.value === migrated)) state.pollSourceValue = migrated;
+    else values.push({ value: state.pollSourceValue, label: state.pollSourceValue + " (nicht verfügbar)" });
   }
   select.replaceChildren(new Option("Alle", ""), ...values.map(item => new Option(item.label, item.value)));
   select.value = state.pollSourceValue;
@@ -604,43 +650,43 @@ function updatePollSourceSelect() {
   select.setAttribute("aria-label", select.selectedOptions[0]?.textContent || `Alle ${noun}`);
 }
 
-function updatePollOptions(reset = false) {
-  if (reset) {
-    state.pollRankOverrides = [0, 1, 2];
-    state.pollDateLabels = [null, null, null];
-  }
-  if (reset || !state.selectedPollRanks.size) state.selectedPollRanks = new Set([0]);
+function pollRankForSlot(entries, slot) {
+  if (state.pollTimeMode === "current") return slot;
+  const from = state.pollTimeMode === "from";
+  const date = state.pollDateLabels[from ? 0 : slot];
+  if (!date) return from ? slot : (state.pollRankOverrides[slot] ?? slot);
+  const base = entries.findIndex(({ poll }) => poll.date <= date);
+  return base < 0 ? -1 : base + (from ? slot : 0);
+}
+
+function updatePollOptions() {
+  if (!state.selectedPollRanks.size) state.selectedPollRanks = new Set([0]);
   els.polls.replaceChildren();
   const singleRegion = state.regions.size === 1 ? [...state.regions][0] : null;
-  const regionPolls = singleRegion
-    ? selectablePollEntries(singleRegion).map(entry => entry.poll)
-    : [...new Map([...state.regions]
-        .flatMap(region => selectablePollEntries(region).map(entry => entry.poll))
-        .sort((left, right) => right.date.localeCompare(left.date))
-        .map(poll => [poll.date, poll])).values()];
+  const note = document.querySelector("#poll-data-note");
+  note.textContent = dataNotes(state.regions).join(" · ");
+  note.hidden = !note.textContent;
+  const today = todayInBerlin();
+  const regions = [...state.regions].map(selectablePollEntries);
   [0, 1, 2].forEach(index => {
-    const matchingBaseRank = state.pollDateLabels[0] ? regionPolls.findIndex(item => item.date <= state.pollDateLabels[0]) : 0;
-    const baseRank = matchingBaseRank < 0 ? Math.max(0, regionPolls.length - 1) : matchingBaseRank;
-    const rank = state.pollTimeMode === "from"
-      ? baseRank + index
-      : state.pollTimeMode === "free"
-        ? (state.pollRankOverrides[index] ?? index)
-        : index;
-    const poll = regionPolls[rank];
+    const matches = regions.map(entries => entries[pollRankForSlot(entries, index)]?.poll).filter(Boolean);
+    const poll = matches.sort((a, b) => b.date.localeCompare(a.date))[0];
     const wrap = document.createElement("div");
     wrap.className = "poll-option-row";
     wrap.style.setProperty("--poll-opacity", [1, .62, .34][index]);
     const id = `poll-${index}`;
-    const detail = singleRegion && poll ? `${poll.institute} · ${formatDate(poll.date)}` : `für jedes ausgewählte Parlament`;
+    const date = state.pollTimeMode === "from" ? state.pollDateLabels[0] : state.pollTimeMode === "free" ? state.pollDateLabels[index] : null;
+    const detail = !poll ? (date ? "Keine Umfrage bis zu diesem Datum" : "Keine passende Umfrage")
+      : singleRegion ? [poll.institute, formatDate(poll.date)].join(" · ") : matches.length + " von " + regions.length + " Parlamenten";
     const expandedDetail = singleRegion && poll ? [poll.client, poll.institute, formatDate(poll.date)].filter(Boolean).join(" · ") : detail;
-    const heading = state.pollTimeMode === "free" && poll
-      ? formatDate(state.pollDateLabels[index] || poll.date)
-      : state.pollTimeMode === "from"
-        ? (index === 0 ? "Jüngste ab Stichtag" : `${index + 1}. jüngste ab Stichtag`)
-        : index === 0 ? "Neueste" : `${index + 1}. jüngste`;
-    const calendarValue = state.pollDateLabels[index] || poll?.date || "";
-    const calendarEnabled = regionPolls.length && (state.pollTimeMode === "free" || (state.pollTimeMode === "from" && index === 0));
-    wrap.innerHTML = `<div class="poll-calendar-wrap"><button class="poll-calendar-button" type="button" aria-label="Datum für ${index === 0 ? "neueste" : `${index + 1}. jüngste`} Umfrage wählen" ${calendarEnabled ? "" : "disabled"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3v3M17 3v3M4.5 9h15M6 5h12a2 2 0 0 1 2 2v12H4V7a2 2 0 0 1 2-2Z"/></svg></button><div class="poll-calendar-popover" hidden><input class="poll-date-input" type="date" min="1996-01-01" max="${regionPolls[0]?.date || ""}" value="${calendarValue}"></div></div><div class="choice poll-choice"><input id="${id}" type="checkbox" value="${index}" ${state.selectedPollRanks.has(index) ? "checked" : ""}><label for="${id}"><span><strong>${heading}</strong><small class="poll-basic-detail">${detail}</small><small class="poll-tab-detail">${expandedDetail}</small></span></label></div>`;
+    const heading = state.pollTimeMode === "free" && date ? "Stichtag " + formatDate(date)
+      : state.pollTimeMode === "from" && date ? (index === 0 ? "Bis " + formatDate(date) : (index + 1) + ". jüngste bis Stichtag")
+      : index === 0 ? "Neueste" : (index + 1) + ". jüngste";
+    const calendarValue = date || poll?.date || "";
+    const calendarEnabled = state.pollTimeMode === "free" || (state.pollTimeMode === "from" && index === 0);
+    wrap.innerHTML = `<div class="poll-calendar-wrap"><button class="poll-calendar-button" type="button" aria-label="Datum für ${index === 0 ? "neueste" : `${index + 1}. jüngste`} Umfrage wählen" ${calendarEnabled ? "" : "disabled"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3v3M17 3v3M4.5 9h15M6 5h12a2 2 0 0 1 2 2v12H4V7a2 2 0 0 1 2-2Z"/></svg></button><div class="poll-calendar-popover" hidden><input class="poll-date-input" type="date" min="1996-01-01" max="${today}" value="${calendarValue}"></div></div><div class="choice poll-choice"><input id="${id}" type="checkbox" value="${index}" ${state.selectedPollRanks.has(index) ? "checked" : ""}><label for="${id}"><span><strong>${heading}</strong><small class="poll-basic-detail"></small><small class="poll-tab-detail"></small></span></label></div>`;
+    wrap.querySelector(".poll-basic-detail").textContent = detail;
+    wrap.querySelector(".poll-tab-detail").textContent = expandedDetail;
     const input = wrap.querySelector(".poll-choice > input");
     input.addEventListener("change", () => {
       if (input.checked) state.selectedPollRanks.add(index); else state.selectedPollRanks.delete(index);
@@ -662,17 +708,18 @@ function updatePollOptions(reset = false) {
     const dateInput = wrap.querySelector(".poll-date-input");
     dateInput.addEventListener("change", event => {
       const chosen = event.currentTarget.value;
-      const matchingRank = regionPolls.findIndex(item => item.date <= chosen);
-      const nextRank = matchingRank < 0 ? regionPolls.length - 1 : matchingRank;
-      if (nextRank < 0) return;
-      if (state.pollTimeMode === "from") {
-        state.pollRankOverrides = [nextRank, nextRank + 1, nextRank + 2];
-        state.pollDateLabels = [chosen, null, null];
-      } else {
-        state.pollRankOverrides[index] = nextRank;
-        state.pollDateLabels[index] = chosen;
+      if (chosen && !event.currentTarget.validity.valid) {
+        event.currentTarget.reportValidity();
+        return;
       }
-      updatePollOptions(false);
+      if (state.pollTimeMode === "from") {
+        state.pollRankOverrides = [0, 1, 2];
+        state.pollDateLabels = [chosen || null, null, null];
+      } else {
+        state.pollRankOverrides[index] = index;
+        state.pollDateLabels[index] = chosen || null;
+      }
+      updatePollOptions();
       render();
       if (state.pollTimeMode === "free" && index === 0) {
         const firstPopover = els.polls.querySelector(".poll-calendar-popover");
@@ -685,19 +732,17 @@ function updatePollOptions(reset = false) {
   });
 }
 
-function selectedPollEntries(region = null) {
-  const entries = region ? selectablePollEntries(region) : null;
-  const polls = entries?.map(entry => entry.poll) || null;
-  return [...state.selectedPollRanks].sort().map(slot => {
-    let rank = slot;
-    const chosenDate = state.pollTimeMode === "from" ? state.pollDateLabels[0] : state.pollDateLabels[slot];
-    if (state.pollTimeMode !== "current" && polls && chosenDate) {
-      const matchingRank = polls.findIndex(poll => poll.date <= chosenDate);
-      const baseRank = matchingRank < 0 ? Math.max(0, polls.length - 1) : matchingRank;
-      rank = state.pollTimeMode === "from" ? baseRank + slot : baseRank;
-    } else if (state.pollTimeMode === "free") rank = state.pollRankOverrides[slot] ?? slot;
-    return { slot, rank: entries ? (entries[rank]?.sourceRank ?? -1) : rank };
-  });
+function selectedPollEntries(region) {
+  const entries = selectablePollEntries(region);
+  const counted = new Set();
+  const result = [];
+  for (const slot of [...state.selectedPollRanks].sort()) {
+    const entry = entries[pollRankForSlot(entries, slot)];
+    if (!entry || (state.averageMode && counted.has(entry.sourceRank))) continue;
+    counted.add(entry.sourceRank);
+    result.push({ slot, rank: entry.sourceRank });
+  }
+  return result;
 }
 
 function savedPollSelection() {
@@ -715,10 +760,10 @@ function restoreSavedPollSelection(selection) {
   if (!selection || typeof selection !== "object") return;
   setPollTimeMode(selection.mode || (selection.dateMode ? "free" : "current"));
   state.pollRankOverrides = [0, 1, 2].map((fallback, index) => {
-    const rank = Number(selection.rankOverrides?.[index]);
-    return Number.isInteger(rank) && rank >= 0 ? rank : fallback;
+    const rank = Number(selection.rankOverrides?.[index] ?? fallback);
+    return Number.isSafeInteger(rank) && rank >= 0 ? rank : fallback;
   });
-  state.pollDateLabels = [0, 1, 2].map(index => /^\d{4}-\d{2}-\d{2}$/.test(selection.dateLabels?.[index] || "") ? selection.dateLabels[index] : null);
+  state.pollDateLabels = [0, 1, 2].map(index => selection.dateLabels?.[index] || null);
   state.pollSourceMode = selection.sourceMode === "client" ? "client" : "institute";
   state.pollSourceValue = typeof selection.sourceValue === "string" ? selection.sourceValue : "";
   document.querySelectorAll("[data-poll-source-mode]").forEach(button => {
@@ -727,24 +772,19 @@ function restoreSavedPollSelection(selection) {
     button.setAttribute("aria-pressed", String(active));
   });
   updatePollSourceSelect();
-  updatePollOptions(false);
-  render(false);
+  updatePollOptions();
 }
 
 function pollSelectionLabel(slot, rank, plural = false) {
-  if (state.pollTimeMode !== "current") {
-    const referenceRegion = [...state.regions][0];
-    const poll = (state.data?.polls?.[referenceRegion] || [])[rank];
-    const date = state.pollTimeMode === "from" ? state.pollDateLabels[0] : state.pollDateLabels[slot] || poll?.date;
-    if (!date) return "Gewählter Zeitpunkt";
-    if (state.pollTimeMode === "from") {
-      const rankLabel = slot === 0 ? "Jüngste" : `${slot + 1}. jüngste`;
-      return `${rankLabel}${plural ? " Umfragen" : " Umfrage"} ab ${formatDate(date)}`;
-    }
-    return `${plural ? "Umfragen vom" : "Umfrage vom"} ${formatDate(date)}`;
+  if (state.pollTimeMode === "free") {
+    const date = state.pollDateLabels[slot];
+    if (date) return "Stichtag " + formatDate(date);
+    slot = state.pollRankOverrides[slot] ?? slot;
   }
-  if (slot === 0) return plural ? "Neueste Umfragen" : "Neueste";
-  return plural ? `${slot + 1}. jüngste Umfragen` : `${slot + 1}. jüngste`;
+  const position = slot === 0 ? "Neueste" : (slot + 1) + ". jüngste";
+  const label = position + (plural ? " Umfragen" : "");
+  return state.pollTimeMode === "from" && state.pollDateLabels[0]
+    ? label + " bis " + formatDate(state.pollDateLabels[0]) : label;
 }
 
 function pollValueKeys() {
@@ -762,10 +802,10 @@ document.addEventListener("click", () => {
   document.querySelectorAll(".poll-calendar-popover").forEach(panel => { panel.hidden = true; });
 });
 
-document.querySelectorAll("[data-poll-time-mode]").forEach(button => button.addEventListener("click", event => {
+document.querySelectorAll("button[data-poll-time-mode]").forEach(button => button.addEventListener("click", event => {
   setPollTimeMode(event.currentTarget.dataset.pollTimeMode);
   if (state.data) {
-    updatePollOptions(false);
+    updatePollOptions();
     render();
   }
 }));
@@ -895,13 +935,20 @@ function appendUnselectedSegment(parent, options, animate = false) {
 function changeValueFor(item, party) {
   const value = displayedPartyValue(party, item.poll.values);
   if (state.changeMode === "development") {
-    const sourceRank = Number.isInteger(item.sourceRank) ? item.sourceRank : 0;
-    const previousPoll = (state.data.polls[item.region] || [])[sourceRank + 1];
-    return previousPoll ? { available: true, value: value - displayedPartyValue(party, previousPoll.values) } : { available: false, value: 0 };
+    const entries = selectablePollEntries(item.region);
+    const polls = item.poll.sourcePolls || [item.poll];
+    let previous = 0;
+    for (const poll of polls) {
+      const index = entries.findIndex(entry => entry.poll === poll);
+      const predecessor = index >= 0 ? entries[index + 1]?.poll : null;
+      if (!predecessor) return { available: false, value: 0 };
+      previous += displayedPartyValue(party, predecessor.values);
+    }
+    return { available: true, value: value - previous / polls.length };
   }
   if (state.pollTimeMode !== "current") return { available: false, value: 0 };
   const election = state.data.elections?.[item.region];
-  return election ? { available: true, value: value - displayedPartyValue(party, election.values) } : { available: false, value: 0 };
+  return election?.date ? { available: true, value: value - displayedPartyValue(party, election.values) } : { available: false, value: 0 };
 }
 
 function changeLegend() {
@@ -936,6 +983,7 @@ function updateYAxisPosition() {
   const scrollRect = els.scroll.getBoundingClientRect();
   overlay.style.left = `${scrollRect.left - frameRect.left}px`;
   overlay.style.top = `${scrollRect.top - frameRect.top}px`;
+  overlay.style.transform = `translateY(${-els.scroll.scrollTop}px)`;
   const axisX = Number(layer.dataset.axisX);
   const axisTop = Number(layer.dataset.axisTop);
   const axisBottom = Number(layer.dataset.axisBottom);
@@ -1127,6 +1175,13 @@ function setBarsEnabled(enabled) {
   window.setTimeout(() => { if (animation === barVisibilityAnimation && !state.barColors) render(false); }, 640);
 }
 
+function setChartZoomOpen(open, visible = platformDeveloperSettings().viewSize.visible) {
+  const toggle = document.querySelector("#view-zoom-toggle");
+  toggle.hidden = !visible || !state.viewSizeEnabled || !state.viewZoomEnabled;
+  els.viewZoomControls.hidden = toggle.hidden || !open;
+  toggle.setAttribute("aria-expanded", String(!els.viewZoomControls.hidden));
+}
+
 function currentViewScale(axis = "y") {
   const value = Number(state.viewScales[state.mobileView ? "mobile" : "desktop"]?.[axis]);
   const minimum = axis === "x" ? .4 : .6;
@@ -1141,6 +1196,7 @@ function setViewScale(axis, next) {
   state.viewScales[platform][axis] = Math.max(minimum, Math.min(maximum, Math.round(next * 10) / 10));
   localStorage.setItem("view-scales", JSON.stringify(state.viewScales));
   render(false);
+  showViewGestureStatus(axis);
 }
 
 let viewGestureStatusTimer;
@@ -1297,6 +1353,26 @@ function calculateBarLayout(groups, requestedPlotWidth, horizontalScale, compact
   return { plotWidth: offset, layouts, barWidth, barGap: finalBarGap, blockGap };
 }
 
+function selectedPollSeries() {
+  const selectedRegions = [...state.regions];
+  const rawSeries = selectedRegions.flatMap(region => selectedPollEntries(region).map(({ slot, rank }) => {
+    const poll = (state.data.polls[region] || [])[rank];
+    return poll ? { region, rank: slot, sourceRank: rank, poll } : null;
+  }).filter(Boolean));
+  const series = state.averageMode ? selectedRegions.map(region => {
+    const items = rawSeries.filter(item => item.region === region);
+    if (!items.length) return null;
+    const values = Object.fromEntries(pollValueKeys().map(party => [party, items.reduce((sum, item) => sum + Number(item.poll.values[party] || 0), 0) / items.length]));
+    const newest = items.reduce((a, b) => a.poll.date >= b.poll.date ? a : b);
+    return {
+      region, rank: 0, sourceRank: newest.sourceRank, average: true,
+      poll: { institute: items.length === 1 ? "Ø 1 Umfrage" : "Ø " + items.length + " Umfragen",
+        date: newest.poll.date, client: "", values, sourcePolls: items.map(item => item.poll) }
+    };
+  }).filter(Boolean) : rawSeries;
+  return { rawSeries, series };
+}
+
 function render(animate = true, outputMode = false, suppressPreviewRefresh = false) {
   if (!outputMode && !suppressPreviewRefresh) scheduleOpenPreviewRefresh();
   applyViewMode();
@@ -1310,22 +1386,17 @@ function render(animate = true, outputMode = false, suppressPreviewRefresh = fal
   updateSelectionOrderBadges();
   const backgroundVisible = state.showLut && state.showBackground;
   setCycleButton(els.barNeonMode, state.barStyle, barStyleOptions);
-  els.chartSection.classList.toggle("mobile-view", state.mobileView);
+  // Narrow panes can use compact chart margins without changing a saved project.
+  const split = document.body.classList.contains("preview-split-active");
+  const paneWidth = els.scroll.clientWidth || els.chartSection.clientWidth || window.innerWidth;
+  const compact = state.mobileView || (!outputMode && (split || !startsMobile) && paneWidth < 700);
+  els.chartSection.classList.toggle("mobile-view", compact);
   els.chartSection.classList.toggle("hide-chart-background", !backgroundVisible);
   els.chartSection.classList.toggle("view-3d-active", state.export3d);
   updateComparisonButtons();
   updateElectionVisibility();
   const selectedRegions = [...state.regions];
-  const rawSeries = selectedRegions.flatMap(region => selectedPollEntries(region).map(({ slot, rank }) => {
-    const poll = (state.data.polls[region] || [])[rank];
-    return poll ? { region, rank: slot, sourceRank: rank, poll } : null;
-  }).filter(Boolean));
-  const series = state.averageMode ? selectedRegions.map(region => {
-    const items = rawSeries.filter(item => item.region === region);
-    if (!items.length) return null;
-    const values = Object.fromEntries(pollValueKeys().map(party => [party, items.reduce((sum, item) => sum + Number(item.poll.values[party] || 0), 0) / items.length]));
-    return { region, rank: 0, sourceRank: items[0].sourceRank, average: true, poll: { institute: `Ø ${items.length} Umfragen`, date: items[0].poll.date, client: "", values, sourcePolls: items.map(item => item.poll) } };
-  }).filter(Boolean) : rawSeries;
+  const { rawSeries, series } = selectedPollSeries();
   const parties = [...state.parties];
   const motionEnabled = animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const oldLayout = state.chartLayout;
@@ -1335,17 +1406,28 @@ function render(animate = true, outputMode = false, suppressPreviewRefresh = fal
   const newLabelDelay = hasExistingBars ? 1220 : 430;
   const oneRegion = selectedRegions.length === 1;
   els.title.textContent = oneRegion ? selectedRegions[0] : `${selectedRegions.length} Parlamente im Vergleich`;
-  els.meta.textContent = state.averageMode ? `Durchschnitt aus ${rawSeries.length} Umfragen` : series.length === 1 ? `${series[0].poll.institute} · ${formatDate(series[0].poll.date)}` : `${series.length} Umfragen aus ${selectedRegions.length} Parlamenten`;
-  els.description.textContent = state.averageMode ? `Nach Parteien gruppiertes Balkendiagramm mit Durchschnittswerten aus ${rawSeries.length} Umfragen.` : `Nach Parteien gruppiertes Balkendiagramm mit ${series.length} Umfragen aus ${selectedRegions.length} Parlamenten.`;
+  const count = rawSeries.length + (rawSeries.length === 1 ? " Umfrage" : " Umfragen");
+  const covered = new Set(rawSeries.map(item => item.region)).size;
+  const coverage = oneRegion ? "" : covered === selectedRegions.length
+    ? " · " + covered + " Parlamente" : " · " + covered + " von " + selectedRegions.length + " Parlamenten";
+  els.meta.textContent = state.averageMode ? "Durchschnitt aus " + count + coverage
+    : series.length === 1 && oneRegion ? series[0].poll.institute + " · " + formatDate(series[0].poll.date) : count + coverage;
+  const grouping = state.groupBy === "region" ? "Parlamenten" : "Parteien";
+  els.description.textContent = "Nach " + grouping + " gruppiertes Balkendiagramm. " + els.meta.textContent + ".";
   els.chart.replaceChildren();
+  els.empty.textContent = !parties.length ? "Bitte mindestens eine Partei auswählen."
+    : !series.length && state.pollTimeMode !== "current" && state.pollDateLabels.some(Boolean)
+      ? "Keine Umfrage bis zu diesem Datum." : "Für diese Auswahl sind keine Daten verfügbar.";
   els.empty.hidden = outputMode ? Boolean(parties.length) : Boolean(series.length && parties.length);
   els.scroll.hidden = outputMode ? !parties.length : !series.length || !parties.length;
   if (!parties.length || (!outputMode && !series.length)) {
     state.chartLayout = new Map();
+    updateConfigurationCode();
+    updateA4Controls();
+    updateExportSummary();
     return;
   }
 
-  const compact = state.mobileView;
   const regionRunCounts = selectedRegions.map(region => series.filter(item => item.region === region).length);
   const needsVerticalRegionNames = state.fullRegionNames && selectedRegions.length > 1 && state.groupBy === "party" && regionRunCounts.some(count => compact ? count < 3 : count === 1);
   // On phones the scale sits on the actual edge while the bars retain a small
@@ -1354,7 +1436,10 @@ function render(animate = true, outputMode = false, suppressPreviewRefresh = fal
   const longestRegion = Math.max(0, ...selectedRegions.map(region => (state.fullRegionNames ? region : REGION_CODES[region]).replace("-", "").length));
   const regionSpace = needsVerticalRegionNames ? Math.max(58, Math.min(126, longestRegion * (compact ? 4.1 : 5.2))) : 24;
   const partySpace = compact ? 54 : 38;
-  const margin = { top: 62, right: compact ? 12 : 34, bottom: 58 + regionSpace + partySpace, left: compact ? 48 : 160 };
+  // Keep the upper grid line below the heading, including wrapped poll details.
+  const fullscreenHeight = document.body.classList.contains("view-fullscreen-active") ? els.scroll.clientHeight : 0;
+  const top = fullscreenHeight && !outputMode ? Math.max(62, Math.ceil(els.meta.getBoundingClientRect().bottom) + 10) : 62;
+  const margin = { top, right: compact ? 12 : 34, bottom: 58 + regionSpace + partySpace, left: compact ? 48 : 160 };
   const clusterContainsData = group => group.bars.some(({ party, item }) => displayedPartyValue(party, item.poll.values) > 0);
   const allGroupedBars = state.groupBy === "region"
     ? selectedRegions.map(region => ({ key: `region:${region}`, bars: parties.flatMap(party => series.filter(item => item.region === region).map(item => ({ party, item }))) }))
@@ -1371,7 +1456,7 @@ function render(animate = true, outputMode = false, suppressPreviewRefresh = fal
     return;
   }
   const totalBarCount = Math.max(1, groupedBars.reduce((count, group) => count + Math.max(1, group.bars.length), 0));
-  const desktopModeOnMobileDevice = startsMobile && !state.mobileView;
+  const desktopModeOnMobileDevice = startsMobile && !state.mobileView && !split;
   const availableWidth = Math.max(desktopModeOnMobileDevice ? 1500 : 320, els.scroll.clientWidth - 2);
   const visibleBarLimit = compact ? 9 : 20;
   const visiblePlotWidth = availableWidth - margin.left - margin.right;
@@ -1396,8 +1481,9 @@ function render(animate = true, outputMode = false, suppressPreviewRefresh = fal
   }
   const barLayout = calculateBarLayout(groupedBars, requestedWidth - margin.left - margin.right, horizontalScale, compact, minimumSlotWidth, outputMode && state.outputBarWidth === "adapted");
   const width = margin.left + margin.right + barLayout.plotWidth;
-  const fullscreenHeight = document.body.classList.contains("view-fullscreen-active") ? window.innerHeight : 0;
-  const height = Math.max(compact ? 520 : 590, fullscreenHeight);
+  const height = fullscreenHeight && !outputMode
+    ? Math.max(margin.top + margin.bottom + 96, fullscreenHeight)
+    : Math.max(compact ? 520 : 590, fullscreenHeight);
   const innerH = height - margin.top - margin.bottom;
   const baselineY = margin.top + innerH;
   const floorBackY = baselineY - (compact ? 18 : 44);
@@ -1544,7 +1630,7 @@ function render(animate = true, outputMode = false, suppressPreviewRefresh = fal
       const election = state.data.elections?.[item.region];
       const change = changeValueFor(item, party);
       const delta = change.value;
-      const isNew = !election?.represented?.includes(party) && value >= 5 && party !== "Sonstige";
+      const isNew = Boolean(election?.date) && !election.represented.includes(party) && value >= 5 && party !== "Sonstige";
       const h = state.barColors ? (value / yMax) * innerH : 0;
       if (barIndex > 0 && secondaryBlockKey(group.bars[barIndex]) !== secondaryBlockKey(group.bars[barIndex - 1])) passedBlockBreaks += 1;
       const x = startX + barIndex * (barWidth + barGap) + passedBlockBreaks * blockGap;
@@ -1829,8 +1915,21 @@ function formatTimestamp(value) {
     hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short"
   }).format(value instanceof Date ? value : new Date(value));
 }
-function dataRetrievalStamp() {
+function dataImportStamp() {
   return state.data?.updatedAt ? formatTimestamp(state.data.updatedAt) : `${formatDate(state.data.updated)} · Uhrzeit nicht verfügbar`;
+}
+
+function outputDataNote() {
+  const notes = dataNotes(state.regions);
+  if (!notes.length) return "";
+  return " · " + (notes.length === 1 ? notes[0] : "Abweichender Datenstand in " + notes.length + " Bereichen");
+}
+function exportFileKey() {
+  const code = configurationCode();
+  return code.length <= 170 ? code : state.data.updated + "-" + code.split(".")[0];
+}
+function footerCodeFit(width) {
+  return (configurationCode().length + 60) * 7 > width ? { textLength: width, lengthAdjust: "spacingAndGlyphs" } : {};
 }
 
 function newestProjectsFirst(projects) {
@@ -1841,8 +1940,10 @@ function newestProjectsFirst(projects) {
 async function loadProjects() {
   const list = document.querySelector("#report-project-list");
   if (!list) return;
+  const owner = currentReportIdentity;
   list.replaceChildren();
   const result = await reportRequest("/projects");
+  if (owner !== currentReportIdentity) return;
   const projects = newestProjectsFirst(result.projects || []);
   if (!projects.length) {
     const empty = document.createElement("p");
@@ -1862,7 +1963,8 @@ async function loadProjects() {
     const detail = document.createElement("span");
     detail.textContent = project.detail;
     const meta = document.createElement("small");
-    meta.textContent = `${project.configuration} · ${formatTimestamp(project.updated_at)}`;
+    meta.textContent = formatTimestamp(project.updated_at);
+    meta.title = project.configuration;
     button.append(title, detail, meta);
     button.addEventListener("click", async () => {
       try {
@@ -1897,6 +1999,7 @@ async function loadProjects() {
 
 async function saveCurrentProject(projectName = "", selectedSlot = 0, projects = null) {
   if (!currentReportRole || !state.data) throw new Error("Bitte zuerst anmelden.");
+  const owner = currentReportIdentity;
   const payload = {
     configuration: configurationCode(),
     pollSelection: savedPollSelection(),
@@ -1906,9 +2009,11 @@ async function saveCurrentProject(projectName = "", selectedSlot = 0, projects =
     detail: document.querySelector("#chart-meta")?.textContent?.trim() || "Aktuelle Konfiguration"
   };
   if (!projects) ({ projects } = await reportRequest("/projects"));
+  if (owner !== currentReportIdentity) return null;
   const target = projects.find(project => project.slot === selectedSlot);
   if (target) {
     if (await openProjectActionDialog({ title: "Projekt überschreiben?", choices: [{ value: "overwrite", label: "Überschreiben", danger: true }] }) !== "overwrite") return null;
+    if (owner !== currentReportIdentity) return null;
     await reportRequest(`/projects/${encodeURIComponent(target.id)}`, { method: "PATCH", body: JSON.stringify(payload) });
   } else if (projects.length < 5) {
     await reportRequest("/projects", { method: "POST", body: JSON.stringify(payload) });
@@ -1945,6 +2050,7 @@ function openProjectActionDialog({ title, message, choices = [], danger = false,
     cancel.value = "";
     cancel.textContent = "Abbrechen";
     cancel.className = "project-action-cancel";
+    cancel.autofocus = danger || choices.some(choice => choice.danger);
     options.append(cancel);
   }
   form.append(options);
@@ -1958,13 +2064,21 @@ function openProjectActionDialog({ title, message, choices = [], danger = false,
   }, { once: true }));
 }
 
-function confirmGlobalSettingsOverwrite() {
+function confirmGlobalSettingsOverwrite(title) {
   const dialog = document.createElement("dialog");
   dialog.className = "project-action-dialog";
   const form = document.createElement("form");
   form.method = "dialog";
   const heading = document.createElement("strong");
   heading.textContent = "Globales UI wirklich überschreiben?";
+  const notice = document.createElement("p");
+  notice.textContent = "„" + title + "“ ist der globale Standard für alle. Klicke zur Bestätigung nacheinander auf 1, 2 und 3.";
+  const exit = document.createElement("button");
+  exit.type = "button";
+  exit.className = "panel-close";
+  exit.setAttribute("aria-label", "Abbrechen");
+  exit.textContent = "×";
+  exit.addEventListener("click", () => dialog.close(""));
   const steps = document.createElement("div");
   steps.className = "settings-confirm-steps";
   const options = document.createElement("div");
@@ -1978,6 +2092,8 @@ function confirmGlobalSettingsOverwrite() {
   let deadline = 0;
   const reset = () => {
     step = 0;
+    deadline = 0;
+    exit.hidden = false;
     clearInterval(timer);
     options.replaceChildren();
     steps.replaceChildren();
@@ -1992,9 +2108,11 @@ function confirmGlobalSettingsOverwrite() {
         if (digit < 3) {
           button.disabled = true;
           steps.children[digit].disabled = false;
+          steps.children[digit].focus();
           return;
         }
         steps.replaceChildren();
+        exit.hidden = true;
         deadline = Date.now() + 10000;
         options.append(overwrite, cancel);
         const tick = () => {
@@ -2003,12 +2121,16 @@ function confirmGlobalSettingsOverwrite() {
           overwrite.textContent = `Global überschreiben (${remaining})`;
         };
         tick();
+        cancel.focus();
         timer = setInterval(tick, 200);
       });
       steps.append(button);
     }
   };
-  form.append(heading, steps, options);
+  const header = document.createElement("div");
+  header.className = "settings-confirm-heading";
+  header.append(heading, exit);
+  form.append(header, notice, steps, options);
   dialog.append(form);
   document.body.append(dialog);
   reset();
@@ -2041,7 +2163,7 @@ function askPersonalSettingsOnLogin() {
   document.body.append(dialog);
   dialog.showModal();
   return new Promise(resolve => dialog.addEventListener("close", () => {
-    const result = { own: dialog.returnValue === "own", remember: checkbox.checked };
+    const result = { own: dialog.returnValue === "own", remember: checkbox.checked && ["own", "current"].includes(dialog.returnValue) };
     dialog.remove();
     resolve(result);
   }, { once: true }));
@@ -2065,45 +2187,66 @@ function confirmProjectDeletion() {
 async function askProjectName() {
   const dialog = document.querySelector("#project-name-dialog");
   const input = document.querySelector("#project-name-input");
+  const owner = currentReportIdentity;
   const { projects } = await reportRequest("/projects");
-  const select = document.querySelector("#project-save-slot");
-  select.replaceChildren();
-  for (let slot = 1; slot <= 5; slot += 1) {
-    const option = document.createElement("option"); option.value = String(slot);
-    option.textContent = projects.find(project => project.slot === slot)?.title || `Freier Platz ${slot}`;
-    select.append(option);
-  }
-  select.value = String([1, 2, 3, 4, 5].find(slot => !projects.some(project => project.slot === slot)) || 1);
+  if (owner !== currentReportIdentity) return null;
+  const slots = document.querySelector("#project-save-slot");
+  renderSaveSlots(slots, projects, 5, (slot, saved) => saved?.title || `Freier Platz ${slot}`);
   input.value = "";
+  dialog.returnValue = "";
   dialog.showModal();
   requestAnimationFrame(() => input.focus());
   return new Promise(resolve => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "save" ? { name: input.value, slot: Number(select.value), projects } : null), { once: true });
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "save" ? { name: input.value, slot: Number(slots.querySelector('[aria-pressed="true"]').value), projects } : null), { once: true });
   });
 }
 
-async function openProjectConfiguration(configuration, pollSelection = null, projectSettings = null) {
-  const previous = captureSettingsSnapshot();
-  applyConfigurationCode(configuration, { nativeLayout: true });
-  const imported = projectSettings ? sanitizeSettingsSnapshot(projectSettings) : captureSettingsSnapshot();
-  const changed = settingsDiffer(imported, previous);
-  if (changed) {
-    const choice = await openProjectActionDialog({ title: "Was soll geöffnet werden?", choices: [{ value: "data", label: "Daten" }, { value: "all", label: "Daten + UI" }], showCancel: false });
-    if (!choice) { applySettingsSnapshot(previous); return false; }
-    if (choice === "data") applySettingsSnapshot(previous);
-    else if (projectSettings) applySettingsSnapshot(imported);
+function renderSaveSlots(slots, entries, limit, label) {
+  slots.replaceChildren();
+  const firstFree = Array.from({ length: limit }, (_, index) => index + 1).find(slot => !entries.some(item => item.slot === slot)) || 1;
+  for (let slot = 1; slot <= limit; slot += 1) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "settings-save-slot-button";
+    button.value = String(slot);
+    button.textContent = label(slot, entries.find(item => item.slot === slot));
+    button.setAttribute("aria-pressed", String(slot === firstFree));
+    button.addEventListener("click", () => {
+      slots.querySelectorAll("button").forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+    });
+    slots.append(button);
   }
+}
+
+async function openProjectConfiguration(configuration, pollSelection = null, projectSettings = null) {
+  const decoded = decodeProjectCode(configuration);
+  const imported = projectSettings ? sanitizeSettingsSnapshot(projectSettings) : decoded.settings;
+  const changed = personalSettingsDiffer(imported);
+  let choice = "all";
+  if (changed) {
+    choice = await openProjectActionDialog({ title: "Was soll geöffnet werden?", choices: [{ value: "data", label: "Daten" }, { value: "all", label: "Daten + UI" }] });
+    if (choice !== "data" && choice !== "all") return false;
+  }
+  applyDecodedProject(decoded, { nativeLayout: true, settings: choice === "all" ? imported : null, pollSelection });
   projectSettingsSnapshot = !projectSettings || changed ? imported : null;
-  if (pollSelection) restoreSavedPollSelection(pollSelection);
   renderSettingsSlots();
   return true;
 }
 
-function applyConfigurationCode(text, { nativeLayout = false } = {}) {
-  if (!/^[0-9A-Za-z]{13,32}$/.test(text)) throw new Error("Bitte einen gültigen Code eingeben.");
-  const hasCalendarConfiguration = text.length >= 21;
-  const calendarConfiguration = hasCalendarConfiguration ? decodeCalendarConfiguration(text.slice(-8)) : { enabled: false, mode: "current", dates: [null, null, null] };
-  const baseCode = hasCalendarConfiguration ? text.slice(0, -8) : text;
+function applyConfigurationCode(text, options) {
+  const decoded = decodeProjectCode(text);
+  applyDecodedProject(decoded, options);
+  return decoded.settings;
+}
+
+// Decoding is deliberately side-effect free. The same reader is used for
+// settings-only imports, share URLs and the project confirmation dialog.
+function decodeProjectCode(text, { settingsOnly = false } = {}) {
+  if (!PROJECT_CODE_PATTERN.test(text)) throw new Error("Bitte einen gültigen Code eingeben.");
+  const [legacy, suffix] = text.split(".");
+  const { exportFormat, ...source } = decodeProjectExtras(suffix);
+  const calendar = legacy.length >= 21 ? decodeCalendarConfiguration(legacy.slice(-8)) : { mode: "current", dates: [null, null, null] };
+  const baseCode = legacy.length >= 21 ? legacy.slice(0, -8) : legacy;
   const partyUniverse = Object.keys(PARTY_META);
   const partyCount = orderedChoiceCount(partyUniverse.length);
   const regionCount = orderedChoiceCount(state.data.regions.length);
@@ -2112,104 +2255,54 @@ function applyConfigurationCode(text, { nativeLayout = false } = {}) {
   const modeValue = value / legacySpace;
   const mode = Number(modeValue & 0xffffffffn);
   if (modeValue >= (1n << 54n)) throw new Error("Dieser Code gehört nicht zu einer gültigen Konfiguration.");
-  state.outputBarWidth = modeValue & (1n << 53n) ? "adapted" : "standard";
-  state.chartTheme = chartThemeOptions[Number((modeValue >> 51n) & 3n)][0];
-  const decodeTone = shift => {
-    const encoded = Number((modeValue >> shift) & 31n);
-    return (encoded >= 22 ? encoded - 32 : encoded <= 10 ? encoded : 0) * 5;
-  };
-  state.uiBrightness = decodeTone(41n);
-  state.uiSaturation = decodeTone(46n);
-  state.averageMode = Boolean(mode & 1);
-  state.mobileView = Boolean(mode & 2);
-  state.groupBy = mode & 4 ? "region" : "party";
-  state.a4Mode = true;
-  state.fullRegionNames = Boolean(mode & 16);
-  state.electionDates = !(mode & 32);
-  state.a4Orientation = mode & 128 ? "landscape" : mode & 64 ? "portrait" : "auto";
-  state.showSinceElection = !(mode & 256);
-  state.showBrackets = !(mode & 512);
-  state.showLabels = !(mode & 1024);
-  state.barColors = !(mode & 2048);
-  state.showPercentValues = !(mode & 4096);
-  state.showLut = !(mode & 8192);
-  state.showBackground = !(mode & 16384);
-  state.export3d = !(mode & 32768);
-  state.regionLabelMode = ["auto", "0", "90", "off"][(mode >> 16) & 3];
-  state.partyLabelMode = ["auto", "0", "90", "off"][(mode >> 18) & 3];
-  state.percentLabelMode = ["without", "with", "off", "without"][(mode >> 20) & 3];
-  state.sinceElectionMode = ["color", "gray", "off", "color"][(mode >> 22) & 3];
-  yAxisMode = ["dynamic", "static", "off", "dynamic"][(mode >> 24) & 3];
-  state.barColorMode = ["party", "lightblue", "gray", "party"][(mode >> 26) & 3];
-  setBarStyle(modeValue & (1n << 35n) ? "hell" : mode & 268435456 ? "matt" : "neon");
-  state.a4DiagramFormat = ["auto", "1x1", "1x2", "1x3", "2x2", "2x3", "auto", "auto"][(mode >>> 29) & 7];
-  state.changeMode = modeValue & (1n << 32n) ? "development" : "election";
-  state.hideEmptyClusters = Boolean(modeValue & (1n << 33n));
-  state.stackUnselected = Boolean(modeValue & (1n << 34n));
-  const remainingInput = document.querySelector("[data-stack-unselected]");
-  if (remainingInput) remainingInput.checked = state.stackUnselected;
-  if (state.a4Orientation === "landscape" && state.a4DiagramFormat === "1x3") state.a4DiagramFormat = "1x2";
-  if (!state.showLabels) {
-    state.showSinceElection = false;
-  }
-  // Projects can be opened on a different kind of device than the one on
-  // which they were saved. Keep their content/settings, but always use the
-  // layout that belongs to the device currently displaying the project.
-  if (nativeLayout) state.mobileView = startsMobile;
-  if (state.mobileView) state.electionDates = false;
-  document.querySelector("#chart-view-settings").hidden = state.mobileView;
   value %= legacySpace;
   const pollMask = Number(value % 7n) + 1;
   value /= 7n;
   const partyRank = value % partyCount;
   const regionRank = value / partyCount;
   if (regionRank >= regionCount) throw new Error("Dieser Code gehört nicht zu einer gültigen Konfiguration.");
-  state.regions = new Set(unrankOrdered(regionRank, state.data.regions));
-  state.parties = modeValue & (1n << 36n) ? new Set() : new Set(unrankOrdered(partyRank, partyUniverse));
-  state.otherParties = new Set(Object.keys(OTHER_PARTIES).filter((party, index) => Boolean(modeValue & (1n << BigInt(37 + index)))));
-  state.selectedPollRanks = new Set([0, 1, 2].filter(rank => pollMask & (1 << rank)));
-  setPollTimeMode(calendarConfiguration.mode || (calendarConfiguration.enabled ? "free" : "current"));
-  state.pollDateLabels = calendarConfiguration.dates;
-  const referencePolls = state.data.polls[[...state.regions][0]] || [];
-  state.pollRankOverrides = calendarConfiguration.dates.map((date, slot) => {
-    if (!date) return slot;
-    const rank = referencePolls.findIndex(poll => poll.date <= date);
-    return rank < 0 ? Math.max(0, referencePolls.length - 1) : rank;
-  });
+  return {
+    // An unextended code has the project's default file format. Settings-only
+    // imports leave unspecified fields alone, as they did for legacy codes.
+    settings: settingsFromMode(modeValue, exportFormat ?? (settingsOnly ? undefined : "pdf")),
+    selection: { ...source, mode: calendar.mode, dateLabels: calendar.dates },
+    mobileView: Boolean(mode & 2), electionDates: !(mode & 32),
+    data: {
+      averageMode: Boolean(mode & 1), groupBy: mode & 4 ? "region" : "party",
+      stackUnselected: Boolean(modeValue & (1n << 34n)),
+      regions: new Set(unrankOrdered(regionRank, state.data.regions)),
+      parties: modeValue & (1n << 36n) ? new Set() : new Set(unrankOrdered(partyRank, partyUniverse)),
+      otherParties: new Set(Object.keys(OTHER_PARTIES).filter((party, index) => Boolean(modeValue & (1n << BigInt(37 + index))))),
+      selectedPollRanks: new Set([0, 1, 2].filter(rank => pollMask & (1 << rank)))
+    }
+  };
+}
+
+function applyDecodedProject(decoded, { nativeLayout = false, settings = decoded.settings, pollSelection = null } = {}) {
+  const selection = pollSelection || decoded.selection;
+  if (selection.dateLabels?.some(date => date && !validPollDate(date, CONFIG_LAST_DAY))) {
+    throw new Error("Ungültiges Datum im Projekt.");
+  }
+  // Check whether the project can still be shared before changing the view.
+  encodeProjectExtras(selection, settings?.output?.exportFormat);
+  Object.assign(state, decoded.data);
+  if (settings) {
+    state.mobileView = nativeLayout ? startsMobile : decoded.mobileView;
+    state.electionDates = !state.mobileView && decoded.electionDates;
+    document.querySelector("#chart-view-settings").hidden = state.mobileView || document.body.classList.contains("view-fullscreen-active");
+  }
   document.querySelector("#average-mode").checked = state.averageMode;
+  document.querySelector("#tab-average-switch").checked = state.averageMode;
   els.mobileView.checked = state.mobileView;
-  els.fullRegionNames.checked = !state.fullRegionNames;
-  setCycleButton(els.abbreviationMode, state.fullRegionNames ? "off" : "on", [["on", "An"], ["off", "Aus"]]);
-  els.showSinceElection.checked = state.showSinceElection;
-  els.showBrackets.checked = state.showBrackets;
-  els.showLabels.checked = state.showLabels;
-  setCycleButton(els.regionLabelMode, state.regionLabelMode, labelModeOptions.rotation);
-  setCycleButton(els.partyLabelMode, state.partyLabelMode, labelModeOptions.rotation);
-  setCycleButton(els.percentLabelMode, state.showPercentValues ? state.percentLabelMode : "off", labelModeOptions.percent);
-  setCycleButton(els.changeMode, state.showSinceElection ? state.changeMode : "off", labelModeOptions.change);
-  setCycleButton(els.sinceElectionMode, state.sinceElectionMode, labelModeOptions.since);
-  els.changeMode.closest(".change-options-group")?.classList.toggle("is-off", !state.showSinceElection);
-  els.showBarColors.checked = state.barColors;
-  setCycleButton(els.barColorMode, state.barColorMode, [["party", "Parteifarben"], ["lightblue", "Hellblau"], ["gray", "Grau"]]);
-  setCycleButton(els.barNeonMode, state.barStyle, barStyleOptions);
-  els.showPercentValues.checked = state.showPercentValues;
-  els.showLut.checked = state.showLut;
-  els.showBackground.checked = state.showBackground;
-  setCycleButton(document.querySelector("#y-axis-mode"), yAxisMode, [["static", "Statisch"], ["dynamic", "Dynamisch"], ["off", "Aus"]]);
-  setCycleButton(document.querySelector("#background-mode"), state.showBackground ? "on" : "off", [["on", "An"], ["off", "Aus"]]);
-  setCycleButton(document.querySelector("#brackets-mode"), state.showBrackets ? "on" : "off", [["on", "An"], ["off", "Aus"]]);
-  document.querySelector("#export-3d").checked = state.export3d;
-  setCycleButton(document.querySelector("#ui-color-mode"), state.chartTheme, chartThemeOptions);
-  syncUiColorControls();
-  syncEmptyClusterControls();
   els.electionDates.checked = state.electionDates;
-  document.querySelector("#a4-mode").checked = state.a4Mode;
-  updateA4Controls();
+  const remainingInput = document.querySelector("[data-stack-unselected]");
+  if (remainingInput) remainingInput.checked = state.stackUnselected;
   els.regions.querySelectorAll("input").forEach(input => input.checked = state.regions.has(input.value));
   els.parties.querySelectorAll('input[name="party"]').forEach(input => input.checked = state.parties.has(input.value));
   document.querySelectorAll('input[name="other-party"]:not([data-stack-unselected])').forEach(input => input.checked = state.otherParties.has(input.value));
-  updatePollOptions(false);
-  render(false);
+  restoreSavedPollSelection(selection);
+  if (settings) applySettingsSnapshot(settings);
+  else render(false);
 }
 
 function cloneChartForFileOutput() {
@@ -2338,8 +2431,8 @@ async function exportChartImage(format = "jpeg") {
 
   const footerCenter = documentWidth / 2;
   const footerY = headerHeight + viewBox.height + 8;
-  addText(`${configurationCode()} · ${currentOutputPlatformLabel()} · ${secondStamp}`, { x: footerCenter, y: footerY, "text-anchor": "middle", fill: "#a8bfd9", "font-size": 9 });
-  addText(`Quelle: Wahlrecht.de · Letzter Datenabruf: ${dataRetrievalStamp()}`, { x: footerCenter, y: footerY + 15, "text-anchor": "middle", fill: "#8fa6c1", "font-size": 8 });
+  addText(`${configurationCode()} · ${currentOutputPlatformLabel()} · ${secondStamp}`, { ...footerCodeFit(footerCenter * 2 - 100), x: footerCenter, y: footerY, "text-anchor": "middle", fill: "#a8bfd9", "font-size": 9 });
+  addText(`Quelle: Wahlrecht.de · Datenimport: ${dataImportStamp()}${outputDataNote()}`, { x: footerCenter, y: footerY + 15, "text-anchor": "middle", fill: "#8fa6c1", "font-size": 8 });
   addText("© 2026 charavision", { x: footerCenter, y: footerY + 30, "text-anchor": "middle", fill: "#dce8f7", "font-size": 8, "font-weight": 700 });
 
   applySvgTheme(documentSvg);
@@ -2362,7 +2455,7 @@ async function exportChartImage(format = "jpeg") {
       blob => blob ? resolve(blob) : reject(new Error("Die Bildgröße konnte nicht verarbeitet werden.")),
       isPng ? "image/png" : "image/jpeg", isPng ? undefined : .94
     ));
-    await downloadBlob(imageBlob, `sonntagsfragen-${configurationCode()}.${isPng ? "png" : "jpg"}`);
+    await downloadBlob(imageBlob, `sonntagsfragen-${exportFileKey()}.${isPng ? "png" : "jpg"}`);
     els.exportMessage.textContent = `${exportWidth} × ${exportHeight} Pixel`;
   } finally {
     URL.revokeObjectURL(blobUrl);
@@ -2372,16 +2465,8 @@ async function exportChartImage(format = "jpeg") {
 function a4ExportClusters() {
   const regions = [...state.regions];
   const parties = [...state.parties];
-  const raw = regions.flatMap(region => selectedPollEntries(region).map(({ slot, rank }) => {
-    const poll = (state.data.polls[region] || [])[rank];
-    return poll ? { region, rank: slot, sourceRank: rank, poll } : null;
-  }).filter(Boolean));
-  const series = state.averageMode ? regions.map(region => {
-    const items = raw.filter(item => item.region === region);
-    if (!items.length) return null;
-    const values = Object.fromEntries(pollValueKeys().map(party => [party, items.reduce((sum, item) => sum + Number(item.poll.values[party] || 0), 0) / items.length]));
-    return { region, rank: 0, sourceRank: items[0].sourceRank, average: true, poll: { date: items[0].poll.date, values } };
-  }).filter(Boolean) : raw;
+  if (!parties.length || !regions.length) return [];
+  const { series } = selectedPollSeries();
   const clusters = state.groupBy === "region" ? regions.map(region => ({
     title: `${region} (${REGION_CODES[region]})`,
     bars: parties.flatMap(party => series.filter(item => item.region === region).map(item => ({ party, item })))
@@ -2396,6 +2481,21 @@ function a4ExportClusters() {
 }
 
 function a4LayoutFor(clusters) {
+  const layout = a4GridFor(clusters);
+  if (layout.sharedPollLegend || layout.capacity === 1 || state.groupBy !== "party") return layout;
+  // Budget the tallest inline legend before slicing pages, including the last, partial page.
+  const { tileWidth, tileHeight } = a4GridGeometry(layout);
+  const labelSpace = state.fullRegionNames ? Math.max(38, ...[...state.regions].flatMap(region => region.split(/(?<=-)/).map(part => part.length * 5.3))) : 38;
+  const minPlotHeight = 100;
+  const needsLegendTile = clusters.some(cluster => {
+    const groups = a4PollLegendGroups(cluster.bars);
+    const noteRows = a4LegendRows(groups, tileWidth - 52);
+    return tileHeight - 62 - a4LegendSpace(59 + labelSpace, noteRows, false) < minPlotHeight;
+  });
+  return needsLegendTile ? { ...layout, capacity: layout.capacity - 1, sharedPollLegend: true } : layout;
+}
+
+function a4GridFor(clusters) {
   const largestCluster = Math.max(0, ...clusters.map(cluster => cluster.bars.length));
   const forcedLandscape = state.a4Orientation === "landscape";
   const forcedPortrait = state.a4Orientation === "portrait" || (state.a4Orientation === "auto" && state.a4DiagramFormat === "1x3");
@@ -2421,6 +2521,43 @@ function a4LayoutFor(clusters) {
   return { width: 1240, height: 1754, columns: 2, rows: state.fullRegionNames ? 3 : 4, capacity: state.fullRegionNames ? 6 : 8, landscape: false };
 }
 
+function a4GridGeometry(layout, rows = layout.rows) {
+  const gapX = 18, gapY = 18, left = 42;
+  const standardTop = Math.max(layout.landscape ? 265 : 300, 186 + Math.ceil(state.regions.size / 3) * 12);
+  const top = layout.splitLargeCluster ? Math.max(245, standardTop - 42) : standardTop;
+  const tileWidth = (layout.width - left * 2 - gapX * (layout.columns - 1)) / layout.columns;
+  const naturalTileHeight = (layout.height - top - 100 - gapY * (rows - 1)) / rows;
+  const tileHeight = layout.splitLargeCluster ? naturalTileHeight * .92 : naturalTileHeight;
+  return { gapX, gapY, left, top, tileWidth, tileHeight };
+}
+
+function a4PollLegendGroups(bars) {
+  // Party bars on the same page can refer to the same poll or average.
+  const items = [...new Set(bars.map(bar => bar.item))];
+  if (state.averageMode) {
+    const sources = items.flatMap(item => item.poll.sourcePolls.map(poll => ({ region: item.region, poll })));
+    return sources.length ? [{ label: "Verwendete Umfragen", noSwatch: true, items: sources }] : [];
+  }
+  return [...state.selectedPollRanks].sort().map(slot => ({
+    label: pollSelectionLabel(slot, state.pollRankOverrides[slot] ?? slot, true),
+    fill: [.68, .34, .14][slot], stroke: [1, .7, .4][slot],
+    items: items.filter(item => item.rank === slot)
+  })).filter(group => group.items.length);
+}
+
+function a4LegendColumns(width, count) {
+  return Math.max(1, Math.min(count, Math.floor(width / 165)));
+}
+
+function a4LegendRows(groups, width) {
+  // Groups sit side by side, so only the tallest one determines the vertical space.
+  return Math.max(0, ...groups.map(group => Math.ceil(group.items.length / a4LegendColumns(width / groups.length, group.items.length))));
+}
+
+function a4LegendSpace(offset, rows, shared) {
+  return shared ? offset + 28 : Math.max(160, offset + 46 + rows * 11);
+}
+
 function fitA4ClustersToLayout(clusters, layout) {
   if (!layout.maxBars) return clusters;
   return clusters.flatMap(cluster => {
@@ -2440,7 +2577,7 @@ function updateExportSummary() {
   const clusters = a4ExportClusters();
   const layout = a4LayoutFor(clusters);
   const fittedClusters = fitA4ClustersToLayout(clusters, layout);
-  const pages = Math.max(1, Math.ceil(fittedClusters.length / layout.capacity));
+  const pages = Math.ceil(fittedClusters.length / layout.capacity);
   els.exportSummary.textContent = `${fittedClusters.length} ${fittedClusters.length === 1 ? "Diagramm" : "Diagramme"} auf ${pages} ${pages === 1 ? "Seite" : "Seiten"}`;
 }
 
@@ -2512,14 +2649,30 @@ function buildA4Page(clusters, pageNumber, pageCount, layout) {
   const regionsY = partyY + 70;
   headerLegend(partyX, regionsY, "PARLAMENTE", selectedRegions.map(region => `${region} (${REGION_CODES[region]})`), 3, rightLegendWidth / 3);
   const regionLegendRows = Math.ceil(selectedRegions.length / 3);
-  if (state.showSinceElection) text(state.changeMode === "development" ? "* = Entwicklung seit der letzten Umfrage" : "* = Differenz seit der letzten Wahl", { x: partyX, y: regionsY + 31 + regionLegendRows * 12, fill: "#8fa6c1", "font-size": 8 });
-  const gapX = 18, gapY = 18, left = 42;
-  const standardTop = Math.max(landscapeHeader ? 265 : 300, regionsY + 62 + regionLegendRows * 12);
-  const top = layout.splitLargeCluster ? Math.max(245, standardTop - 42) : standardTop;
+  if (state.showSinceElection) text(state.changeMode === "development" ? (state.averageMode ? "* = Ø Änderung zur jeweiligen Vorgängerumfrage" : "* = Änderung zur vorherigen passenden Umfrage") : "* = Differenz seit der letzten Wahl", { x: partyX, y: regionsY + 31 + regionLegendRows * 12, fill: "#8fa6c1", "font-size": 8 });
+  const { gapX, gapY, left, top, tileWidth, tileHeight } = a4GridGeometry(layout, rows);
   text(`Gruppiert nach ${state.groupBy === "party" ? "Partei" : "Parlament"}${state.averageMode ? " · Durchschnitt" : ""}`, { x: 42, y: top - 24, fill: chartHeadingColor(), "font-size": 18, "font-weight": 800 });
-  const tileWidth = (width - left * 2 - gapX * (columns - 1)) / columns;
-  const naturalTileHeight = (height - top - 100 - gapY * (rows - 1)) / rows;
-  const tileHeight = layout.splitLargeCluster ? naturalTileHeight * .92 : naturalTileHeight;
+  const drawLegend = (groups, x, y, width, showSources = true) => {
+    const groupWidth = width / Math.max(1, groups.length);
+    groups.forEach((group, index) => {
+      const groupX = x + index * groupWidth;
+      const indent = group.noSwatch ? 0 : 24;
+      if (!group.noSwatch) page.append(svgEl("rect", { x: groupX, y: y - 8, width: 18, height: 9, rx: 1, fill: "#dce8f7", "fill-opacity": group.fill, stroke: "#dce8f7", "stroke-opacity": group.stroke, "stroke-width": 1 }));
+      const headingSize = Math.min(9.33, (groupWidth - indent - 6) / (group.label.length * .6));
+      text(group.label, { x: groupX + indent, y, fill: "#8fa6c1", "font-size": headingSize, "font-weight": 700 });
+      if (!showSources) return;
+      const columns = a4LegendColumns(groupWidth, group.items.length);
+      const rows = Math.ceil(group.items.length / columns);
+      const columnWidth = groupWidth / columns;
+      group.items.forEach(({ region, poll }, noteIndex) => {
+        const note = `${REGION_CODES[region]} · ${poll.institute} · ${formatDate(poll.date)}`;
+        const noteX = groupX + Math.floor(noteIndex / rows) * columnWidth;
+        const noteY = y + 15 + (noteIndex % rows) * 11;
+        const noteSize = Math.min(9.33, (columnWidth - 8) / (note.length * .56));
+        text(note, { x: noteX, y: noteY, fill: "#9bb0c9", "font-size": noteSize });
+      });
+    });
+  };
   const allValues = clusters.flatMap(cluster => cluster.bars.map(({ party, item }) => displayedPartyValue(party, item.poll.values)));
   const yMax = Math.max(50, Math.ceil(Math.max(0, ...allValues) / 10) * 10);
   const rootStyle = getComputedStyle(document.documentElement);
@@ -2533,38 +2686,10 @@ function buildA4Page(clusters, pageNumber, pageCount, layout) {
       : `${newestClusterPoll ? formatDate(newestClusterPoll.date) : "–"} · (historisch)`;
     text(clusterStamp, { x: x + 16, y: y + 43, fill: "#8fa6c1", "font-size": 10.7 });
     const splitClusterRow = Boolean(layout.splitLargeCluster);
-    const showSideLegend = Boolean(splitClusterRow && cluster.continuation);
     const fullRowPlotWidth = tileWidth - 52;
-    const plotWidth = splitClusterRow ? fullRowPlotWidth : tileWidth - 52;
     const legendBars = cluster.legendBars || cluster.bars;
-    const clusterRegions = [...new Set(legendBars.map(({ item }) => item.region))];
-    const pollLegendGroups = state.averageMode ? [{
-      label: "Verwendete Umfragen", noSwatch: true,
-      items: [...state.selectedPollRanks].sort().flatMap(slot => clusterRegions.map(region => {
-        const rank = selectedPollEntries(region).find(entry => entry.slot === slot)?.rank ?? slot;
-        const poll = (state.data.polls[region] || [])[rank];
-        return poll ? `${REGION_CODES[region]} · ${poll.institute} · ${formatDate(poll.date)}` : null;
-      }).filter(Boolean))
-    }] : [...state.selectedPollRanks].sort().map(slot => ({
-      rank: slot,
-      label: pollSelectionLabel(slot, state.pollRankOverrides[slot] ?? slot, true),
-      fill: [.68, .34, .14][slot], stroke: [1, .7, .4][slot],
-      items: clusterRegions.map(region => {
-        const rank = selectedPollEntries(region).find(entry => entry.slot === slot)?.rank ?? slot;
-        const poll = (state.data.polls[region] || [])[rank];
-        return poll ? `${REGION_CODES[region]} · ${poll.institute} · ${formatDate(poll.date)}` : null;
-      }).filter(Boolean)
-    })).filter(group => group.items.length);
-    const pollGroupWidth = showSideLegend
-      ? tileWidth * .16
-      : plotWidth / Math.max(1, pollLegendGroups.length);
-    const pollGroupLayouts = pollLegendGroups.map(group => {
-      const availableLegendWidth = showSideLegend ? pollGroupWidth : plotWidth;
-      const columns = Math.max(1, Math.min(group.items.length, Math.floor(availableLegendWidth / 180)));
-      return { columns, rows: Math.ceil(group.items.length / columns) };
-    });
-    const noteRows = Math.max(0, ...pollGroupLayouts.map(layout => layout.rows));
-    const stackedPollLegendHeight = pollGroupLayouts.reduce((height, layout) => height + 28 + layout.rows * 11, 0);
+    const pollLegendGroups = a4PollLegendGroups(cluster.bars);
+    const noteRows = a4LegendRows(pollLegendGroups, fullRowPlotWidth);
     const labelRuns = [];
     let labelRunStart = 0;
     while (labelRunStart < cluster.bars.length) {
@@ -2595,14 +2720,8 @@ function buildA4Page(clusters, pageNumber, pageCount, layout) {
       : 0;
     const regionLabelSpace = maxVerticalLabelLength ? maxVerticalLabelLength * 5.3 : 38;
     const pollLegendOffset = 59 + regionLabelSpace;
-    const lowerLegendSpace = splitClusterRow
-      ? 72
-      : layout.sharedPollLegend
-        ? Math.max(92, pollLegendOffset + 28)
-        : showSideLegend
-          ? Math.max(160, pollLegendOffset + 38 + noteRows * 11)
-          : Math.max(160, pollLegendOffset + stackedPollLegendHeight + 18);
-    const splitRowFraction = showSideLegend ? Math.max(1, cluster.bars.length) / 30 : 1;
+    const lowerLegendSpace = a4LegendSpace(pollLegendOffset, noteRows, layout.sharedPollLegend);
+    const splitRowFraction = splitClusterRow && cluster.continuation ? Math.max(1, cluster.bars.length) / 30 : 1;
     const plot = { left: x + 40, right: splitClusterRow ? x + 40 + fullRowPlotWidth * splitRowFraction : x + tileWidth - 12, top: y + 62, bottom: y + tileHeight - lowerLegendSpace };
     if (state.showLut && state.showBackground) appendBackgroundWave(page, plot, `page-wave-${index}`);
     if (cluster.empty) {
@@ -2643,7 +2762,7 @@ function buildA4Page(clusters, pageNumber, pageCount, layout) {
         stroke: "#65b6ff", "stroke-opacity": .28, "stroke-width": .8
       }));
     }
-    if (state.showLut) {
+    if (state.showLut && yAxisMode !== "off") {
       page.append(svgEl("line", { x1: plot.left, x2: plot.left, y1: plot.top, y2: plot.bottom, stroke: "#9bb4d0", "stroke-opacity": .58, "stroke-width": 1.2 }));
       page.append(svgEl("line", { x1: plot.left, x2: plot.right, y1: plot.bottom, y2: plot.bottom, stroke: "#9bb4d0", "stroke-opacity": .58, "stroke-width": 1.2 }));
       [0, .5, 1].forEach(fraction => {
@@ -2735,7 +2854,7 @@ function buildA4Page(clusters, pageNumber, pageCount, layout) {
       });
       if (exportStack) page.insertBefore(exportStack, page.childNodes[exportBaseStart]);
       const election = state.data.elections?.[item.region];
-      const isNew = !election?.represented?.includes(party) && value >= 5 && party !== "Sonstige";
+      const isNew = Boolean(election?.date) && !election.represented.includes(party) && value >= 5 && party !== "Sonstige";
       const percentLabelY = Math.max(plot.top + 8, barY - (state.barColors ? extraValue / yMax * (plot.bottom - plot.top) : 0) - 5);
       if (state.showSinceElection && state.pollTimeMode === "current" && isNew) {
         text("NEW", { x: barX + barWidth / 2, y: state.showPercentValues ? percentLabelY - 10 : percentLabelY, "text-anchor": "middle", fill: "#63e6a6", "font-size": cluster.bars.length > 18 ? 6 : 8, "font-weight": 800, "letter-spacing": ".08em" });
@@ -2809,74 +2928,32 @@ function buildA4Page(clusters, pageNumber, pageCount, layout) {
       const labelY = plot.bottom + (runCount > 1 && state.showBrackets
         ? (state.showSinceElection ? 47 : 28)
         : (state.showSinceElection ? 39 : 20));
-      const labelNode = state.showLabels ? text("", { x: runCenter, y: labelY, "text-anchor": rotateRegion ? "end" : "middle", fill: "#a8bfd9", "font-size": 9.33, "font-weight": 700, ...(rotateRegion ? { transform: `rotate(-90 ${runCenter} ${labelY})` } : {}) }) : null;
-      if (state.showLabels && wrapRegion) {
+      const showRunLabel = state.showLabels && (state.groupBy === "party" ? state.regionLabelMode : state.partyLabelMode) !== "off";
+      const labelNode = showRunLabel ? text("", { x: runCenter, y: labelY, "text-anchor": rotateRegion ? "end" : "middle", fill: "#a8bfd9", "font-size": 9.33, "font-weight": 700, ...(rotateRegion ? { transform: `rotate(-90 ${runCenter} ${labelY})` } : {}) }) : null;
+      if (showRunLabel && wrapRegion) {
         const split = hyphenIndex + 1;
         const firstLine = svgEl("tspan", { x: runCenter }); firstLine.textContent = runLabel.slice(0, split);
         const secondLine = svgEl("tspan", { x: runCenter, dy: 10.5 }); secondLine.textContent = runLabel.slice(split);
         labelNode.append(firstLine, secondLine);
-      } else if (state.showLabels) labelNode.textContent = runLabel;
+      } else if (showRunLabel) labelNode.textContent = runLabel;
       runStart = runEnd + 1;
     }
     if (layout.sharedPollLegend && !state.averageMode) {
-      const transparencyY = plot.bottom + pollLegendOffset;
-      pollLegendGroups.forEach((group, groupIndex) => {
-        const groupX = plot.left + groupIndex * ((plot.right - plot.left) / Math.max(1, pollLegendGroups.length));
-        page.append(svgEl("rect", { x: groupX, y: transparencyY - 8, width: 18, height: 9, rx: 1, fill: "#dce8f7", "fill-opacity": group.fill, stroke: "#dce8f7", "stroke-opacity": group.stroke, "stroke-width": 1 }));
-        text(group.label, { x: groupX + 24, y: transparencyY, fill: "#8fa6c1", "font-size": 9.33, "font-weight": 700 });
-      });
+      drawLegend(pollLegendGroups, plot.left, plot.bottom + pollLegendOffset, fullRowPlotWidth, false);
+    } else if (!layout.sharedPollLegend) {
+      drawLegend(pollLegendGroups, plot.left, plot.bottom + pollLegendOffset, fullRowPlotWidth);
     }
-    if (!layout.sharedPollLegend && (!splitClusterRow || showSideLegend)) pollLegendGroups.forEach((group, groupIndex) => {
-      const groupWidth = showSideLegend ? pollGroupWidth : plotWidth / Math.max(1, pollLegendGroups.length);
-      const groupX = showSideLegend ? x + tileWidth * .82 : plot.left + groupIndex * groupWidth;
-      const layout = pollGroupLayouts[groupIndex];
-      const legendBaseY = showSideLegend ? plot.top + 22 + groupIndex * (42 + noteRows * 11) : plot.bottom + pollLegendOffset;
-      if (!group.noSwatch) page.append(svgEl("rect", { x: groupX, y: legendBaseY - 8, width: 18, height: 9, rx: 1, fill: "#dce8f7", "fill-opacity": group.fill, stroke: "#dce8f7", "stroke-opacity": group.stroke, "stroke-width": 1 }));
-      text(group.label, { x: groupX + (group.noSwatch ? 0 : 24), y: legendBaseY, fill: "#8fa6c1", "font-size": 9.33, "font-weight": 700, "letter-spacing": ".03em" });
-      const itemColumnWidth = groupWidth / layout.columns;
-      group.items.forEach((note, noteIndex) => {
-        const noteColumn = Math.floor(noteIndex / layout.rows), noteRow = noteIndex % layout.rows;
-        const noteFontSize = Math.max(5.2, Math.min(9.33, (itemColumnWidth - 8) / (String(note).length * .56)));
-        text(note, { x: groupX + noteColumn * itemColumnWidth, y: legendBaseY + 15 + noteRow * 11, fill: "#9bb0c9", "font-size": noteFontSize });
-      });
-    });
   });
   if (layout.sharedPollLegend) {
     const legendX = left + (columns - 1) * (tileWidth + gapX) + 16;
     const legendY = top + (rows - 1) * (tileHeight + gapY) + 28;
-    const legendWidth = tileWidth - 32;
-    const pageRegions = [...new Set(clusters.flatMap(cluster => cluster.bars.map(({ item }) => item.region)))];
-    const sharedGroups = [...state.selectedPollRanks].sort().map(slot => ({
-      rank: slot,
-      label: pollSelectionLabel(slot, state.pollRankOverrides[slot] ?? slot, true),
-      fill: [.68, .34, .14][slot], stroke: [1, .7, .4][slot],
-      items: pageRegions.map(region => {
-        const rank = selectedPollEntries(region).find(entry => entry.slot === slot)?.rank ?? slot;
-        const poll = (state.data.polls[region] || [])[rank];
-        return poll ? `${REGION_CODES[region]} · ${poll.institute} · ${formatDate(poll.date)}` : null;
-      }).filter(Boolean)
-    })).filter(group => group.items.length);
+    const sharedGroups = a4PollLegendGroups(clusters.flatMap(cluster => cluster.bars));
     text("UMFRAGEDATEN", { x: legendX, y: legendY, fill: chartHeadingColor(), "font-size": 14, "font-weight": 800, "letter-spacing": ".06em" });
-    const groupWidth = legendWidth / Math.max(1, sharedGroups.length);
-    sharedGroups.forEach((group, groupIndex) => {
-      const groupX = legendX + groupIndex * groupWidth;
-      const groupY = legendY + 24;
-      const columns = group.items.length > 6 ? 2 : 1;
-      const rows = Math.ceil(group.items.length / columns);
-      const columnWidth = groupWidth / columns;
-      page.append(svgEl("rect", { x: groupX, y: groupY - 8, width: 18, height: 9, rx: 1, fill: "#dce8f7", "fill-opacity": group.fill, stroke: "#dce8f7", "stroke-opacity": group.stroke, "stroke-width": 1 }));
-      text(group.label, { x: groupX + 24, y: groupY, fill: "#dce8f7", "font-size": 9.33, "font-weight": 700 });
-      group.items.forEach((item, itemIndex) => {
-        const column = Math.floor(itemIndex / rows);
-        const row = itemIndex % rows;
-        const itemFontSize = Math.max(5.2, Math.min(9.33, (columnWidth - 8) / (String(item).length * .56)));
-        text(item, { x: groupX + column * columnWidth, y: groupY + 16 + row * 11, fill: "#9bb0c9", "font-size": itemFontSize });
-      });
-    });
+    drawLegend(sharedGroups, legendX, legendY + 24, tileWidth - 32);
   }
   const footerStamp = formatTimestamp(now);
-  text(`${configurationCode()} · ${currentOutputPlatformLabel()} · ${footerStamp}`, { x: width / 2, y: height - 62, "text-anchor": "middle", fill: "#a8bfd9", "font-size": 10 });
-  text(`Quelle: Wahlrecht.de · Letzter Datenabruf: ${dataRetrievalStamp()}`, { x: width / 2, y: height - 46, "text-anchor": "middle", fill: "#8fa6c1", "font-size": 9 });
+  text(`${configurationCode()} · ${currentOutputPlatformLabel()} · ${footerStamp}`, { ...footerCodeFit(width - 120), x: width / 2, y: height - 62, "text-anchor": "middle", fill: "#a8bfd9", "font-size": 10 });
+  text(`Quelle: Wahlrecht.de · Datenimport: ${dataImportStamp()}${outputDataNote()}`, { x: width / 2, y: height - 46, "text-anchor": "middle", fill: "#8fa6c1", "font-size": 9 });
   text("© 2026 charavision", { x: width / 2, y: height - 30, "text-anchor": "middle", fill: "#dce8f7", "font-size": 9, "font-weight": 700 });
   text(`Seite ${pageNumber} / ${pageCount}`, { x: width - 42, y: height - 30, "text-anchor": "end", fill: "#dce8f7", "font-size": 12, "font-weight": 700 });
   return applySvgTheme(page);
@@ -2918,7 +2995,8 @@ function pdfFromJpegs(images, layout) {
 
 function createA4Pages() {
   let clusters = a4ExportClusters();
-  if (!clusters.length) throw new Error("Bitte mindestens eine Partei und ein Parlament auswählen.");
+  if (!state.parties.size || !state.regions.size) throw new Error("Bitte mindestens eine Partei und ein Parlament auswählen.");
+  if (!clusters.length) throw new Error("Alle Gruppen ohne Daten sind ausgeblendet.");
   const layout = a4LayoutFor(clusters);
   clusters = fitA4ClustersToLayout(clusters, layout);
   const pageGroups = layout.splitLargeCluster
@@ -2933,115 +3011,199 @@ function createA4Pages() {
   return { layout, pages: pageGroups.map((pageClusters, index) => buildA4Page(pageClusters, index + 1, pageGroups.length, layout)) };
 }
 
-function previewBaseWidth() {
-  return document.body.classList.contains("preview-split-active") ? 920 : Math.min(920, Math.max(280, els.previewPages.clientWidth - 56));
+let previewFitted = false;
+function previewAvailableWidth() {
+  const surface = els.previewPages;
+  const style = getComputedStyle(surface);
+  return Math.max(1, surface.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
 }
 
 function applyPreviewZoom() {
+  const available = previewAvailableWidth();
+  const baseWidth = Math.min(920, available);
+  if (previewFitted) els.previewZoom.value = String(Math.min(Number(els.previewZoom.max), Math.floor(available / baseWidth * 100)));
   const percent = Number(els.previewZoom.value);
-  const baseWidth = previewBaseWidth();
-  els.previewZoomValue.textContent = `${percent} %`;
+  els.previewZoomValue.textContent = percent + " %";
   els.previewPages.querySelectorAll(".preview-sheet").forEach(sheet => {
-    sheet.style.width = `${baseWidth * percent / 100}px`;
+    sheet.style.width = (baseWidth * percent / 100) + "px";
     sheet.style.maxWidth = "none";
   });
+}
+
+function setPreviewZoom(percent) {
+  previewFitted = false;
+  els.previewZoom.value = String(Math.max(Number(els.previewZoom.min), Math.min(Number(els.previewZoom.max), Math.round(percent))));
+  applyPreviewZoom();
 }
 
 function fitPreviewWidth() {
   const surface = els.previewPages;
   const pages = [...surface.querySelectorAll(".preview-sheet")];
   const current = pages.find(page => page.getBoundingClientRect().bottom > surface.getBoundingClientRect().top + 12) || pages[0];
-  const style = getComputedStyle(surface);
-  const available = surface.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 4;
-  const percent = Math.max(Number(els.previewZoom.min), Math.min(Number(els.previewZoom.max), Math.floor(available / previewBaseWidth() * 100)));
-  els.previewZoom.value = String(percent);
+  if (!current) return;
+  previewFitted = true;
   applyPreviewZoom();
-  if (current) requestAnimationFrame(() => {
+  requestAnimationFrame(() => {
+    if (!els.previewDialog.open || !current.isConnected) return;
     surface.scrollLeft = 0;
-    surface.scrollTop += current.getBoundingClientRect().top - surface.getBoundingClientRect().top - parseFloat(style.paddingTop);
+    surface.scrollTop += current.getBoundingClientRect().top - surface.getBoundingClientRect().top - parseFloat(getComputedStyle(surface).paddingTop);
   });
 }
 
-function closePreviewOptions() {
-  document.querySelector("#preview-extra-options").classList.remove("is-open");
-  document.querySelector("#preview-options-toggle").setAttribute("aria-expanded", "false");
+function setPreviewOptions(open) {
+  document.querySelector("#preview-extra-options").classList.toggle("is-open", open);
+  document.querySelector("#preview-options-toggle").setAttribute("aria-expanded", String(open));
 }
 
 function syncPreviewToolbarMode() {
-  const width = els.previewDialog.getBoundingClientRect().width;
-  const compact = width < 760;
-  els.previewDialog.classList.toggle("mobile-preview", compact);
-  els.previewDialog.classList.toggle("very-narrow-preview", width < 380);
-  if (previewOnlyRequested) {
-    els.previewDialog.classList.remove("preview-only-collapsed");
-    const header = els.previewDialog.querySelector(".preview-header");
-    const collapsed = header.scrollWidth > header.clientWidth + 1;
-    els.previewDialog.classList.toggle("preview-only-collapsed", collapsed);
-    if (!collapsed) closePreviewOptions();
-  } else if (!compact) closePreviewOptions();
+  const dialog = els.previewDialog;
+  if (!dialog.open) return;
+  const header = dialog.querySelector(".preview-header");
+  // Measure the real single row, including long labels, page count, platform
+  // controls and the currently visible actions. Never measure the folded row.
+  const focused = document.activeElement;
+  const expanded = document.querySelector("#preview-extra-options").classList.contains("is-open");
+  dialog.classList.remove("preview-collapsed");
+  const collapsed = header.scrollWidth > header.clientWidth;
+  dialog.classList.toggle("preview-collapsed", collapsed);
+  const options = document.querySelector("#preview-extra-options");
+  setPreviewOptions(collapsed && (expanded || options.contains(focused)));
+  if (focused === document.querySelector("#preview-options-toggle")) {
+    (collapsed ? focused : document.querySelector("#preview-fit-width")).focus({ preventScroll: true });
+  }
 }
 
-function setPreviewSplitPosition(clientX) {
+function syncPreviewLayout() {
+  if (!els.previewDialog.open) return;
+  syncPreviewToolbarMode();
+  applyPreviewZoom();
+}
+
+let previewMessageTimer;
+function previewMessage(text, error = false) {
+  const message = document.querySelector("#preview-action-message");
+  clearTimeout(previewMessageTimer);
+  const height = els.previewDialog.querySelector(".preview-header").offsetHeight;
+  els.previewDialog.style.setProperty("--preview-header-height", height + "px");
+  message.classList.toggle("is-error", error);
+  message.textContent = text;
+  if (text) previewMessageTimer = setTimeout(() => { message.textContent = ""; }, error ? 5000 : 2400);
+}
+
+async function copyPreviewLink(viewOnly) {
+  try {
+    await navigator.clipboard.writeText(viewOnly ? previewOnlyShareUrl() : configurationShareUrl());
+    previewMessage(viewOnly ? "Vorschau-Link kopiert." : "Projektlink kopiert.");
+  } catch {
+    previewMessage("Link konnte nicht kopiert werden.", true);
+  }
+}
+
+let previewSplitRatio = .56;
+let splitRenderFrame = 0;
+function redrawSplitChart() {
+  if (splitRenderFrame) return;
+  splitRenderFrame = requestAnimationFrame(() => {
+    splitRenderFrame = 0;
+    // A splitter drag changes the chart viewport, not the A4 content.
+    if (state.data) render(false, false, true);
+  });
+}
+
+function setPreviewSplitPosition(clientX, remember = true) {
+  const width = window.innerWidth;
   const minimum = 320;
-  const maximum = Math.max(minimum, window.innerWidth - 320);
-  const position = Math.max(minimum, Math.min(maximum, clientX));
-  document.documentElement.style.setProperty("--preview-split-x", `${position}px`);
-  if (els.previewDialog.open) requestAnimationFrame(syncPreviewToolbarMode);
+  const maximum = width - 340;
+  const position = Math.round(Math.max(minimum, Math.min(maximum, clientX)));
+  if (remember) previewSplitRatio = position / width;
+  document.documentElement.style.setProperty("--preview-split-x", position + "px");
+  const splitter = document.querySelector("#preview-splitter");
+  splitter.setAttribute("aria-valuemin", String(minimum));
+  splitter.setAttribute("aria-valuemax", String(maximum));
+  splitter.setAttribute("aria-valuenow", String(position));
+  splitter.setAttribute("aria-valuetext", Math.round(position / width * 100) + " % Diagramm");
+  redrawSplitChart();
+}
+
+function setPreviewSplitState(active) {
+  document.body.classList.toggle("preview-split-active", active);
+  els.previewDialog.classList.toggle("preview-split", active);
+  const toggle = document.querySelector("#preview-split-toggle");
+  toggle.setAttribute("aria-pressed", String(active));
+  toggle.title = active ? "Zur großen Vorschau" : "Geteilte Ansicht";
+  toggle.setAttribute("aria-label", toggle.title);
+  const output = document.querySelector("#fullscreen-output-toggle");
+  output.title = active ? "Vorschau schließen" : "Vorschau öffnen";
+  output.setAttribute("aria-label", output.title);
+  const splitter = document.querySelector("#preview-splitter");
+  splitter.hidden = !active;
+  if (active) setPreviewSplitPosition(window.innerWidth * previewSplitRatio, false);
+  else redrawSplitChart();
 }
 
 function setPreviewSplit(active) {
-  if (active && window.matchMedia("(max-width: 900px)").matches) return;
-  const toggle = document.querySelector("#preview-split-toggle");
-  const splitter = document.querySelector("#preview-splitter");
-  if (els.previewDialog.open) els.previewDialog.close();
-  document.body.classList.toggle("preview-split-active", active);
-  els.previewDialog.classList.toggle("preview-split", active);
-  toggle.setAttribute("aria-pressed", String(active));
-  toggle.setAttribute("aria-label", active ? "Geteilte Vorschau schließen" : "Vorschau im geteilten Vollbild anzeigen");
-  splitter.hidden = !active;
-  if (active) {
-    if (!getComputedStyle(document.documentElement).getPropertyValue("--preview-split-x").trim()) setPreviewSplitPosition(window.innerWidth * .56);
-    els.previewDialog.show();
-  } else {
-    els.previewDialog.showModal();
+  if (previewOnlyRequested || (active && window.innerWidth <= 900)) return;
+  const dialog = els.previewDialog;
+  const scrollTop = els.previewPages.scrollTop;
+  const scrollLeft = els.previewPages.scrollLeft;
+  if (dialog.open) dialog.close();
+  setPreviewSplitState(active);
+  if (active) dialog.show();
+  else dialog.showModal();
+  syncPreviewLayout();
+  els.previewPages.scrollTop = scrollTop;
+  els.previewPages.scrollLeft = previewFitted ? 0 : scrollLeft;
+  document.querySelector(window.innerWidth <= 900 ? "#close-preview" : "#preview-split-toggle").focus({ preventScroll: true });
+}
+
+function handlePreviewResize() {
+  if (!els.previewDialog.open) return;
+  if (document.body.classList.contains("preview-split-active")) {
+    if (window.innerWidth <= 900) {
+      setPreviewSplit(false);
+      return;
+    }
+    setPreviewSplitPosition(window.innerWidth * previewSplitRatio, false);
   }
-  requestAnimationFrame(() => { syncPreviewToolbarMode(); applyPreviewZoom(); });
+  syncPreviewLayout();
 }
 
 function closeExportPreview() {
-  closePreviewOptions();
-  document.body.classList.remove("preview-split-active");
-  els.previewDialog.classList.remove("preview-split");
-  document.querySelector("#preview-split-toggle").setAttribute("aria-pressed", "false");
-  document.querySelector("#preview-splitter").hidden = true;
+  setPreviewOptions(false);
+  previewMessage("");
   if (els.previewDialog.open) els.previewDialog.close();
+  if (document.body.classList.contains("preview-split-active")) {
+    setPreviewSplitState(false);
+    document.querySelector("#fullscreen-output-toggle").focus({ preventScroll: true });
+  }
 }
 
 function installPreviewSplitter() {
   const splitter = document.querySelector("#preview-splitter");
   let dragging = false;
   splitter.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
     dragging = true;
     splitter.setPointerCapture(event.pointerId);
     splitter.classList.add("dragging");
   });
   splitter.addEventListener("pointermove", event => {
-    if (!dragging) return;
-    setPreviewSplitPosition(event.clientX);
+    if (dragging && !splitter.hidden) setPreviewSplitPosition(event.clientX);
   });
   const stop = event => {
-    if (!dragging) return;
     dragging = false;
     splitter.classList.remove("dragging");
     if (splitter.hasPointerCapture(event.pointerId)) splitter.releasePointerCapture(event.pointerId);
   };
   splitter.addEventListener("pointerup", stop);
   splitter.addEventListener("pointercancel", stop);
+  splitter.addEventListener("lostpointercapture", stop);
   splitter.addEventListener("keydown", event => {
-    if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    const current = Number(splitter.getAttribute("aria-valuenow"));
+    const next = { ArrowLeft: current - 24, ArrowRight: current + 24, Home: 0, End: window.innerWidth }[event.key];
+    if (!Number.isFinite(next)) return;
     event.preventDefault();
-    const current = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--preview-split-x")) || window.innerWidth * .56;
-    setPreviewSplitPosition(current + (event.key === "ArrowLeft" ? -24 : 24));
+    setPreviewSplitPosition(next);
   });
 }
 
@@ -3057,7 +3219,7 @@ function installPreviewGestures() {
     return first && second ? Math.hypot(second.x - first.x, second.y - first.y) : 0;
   };
   surface.addEventListener("pointerdown", event => {
-    if (event.pointerType === "mouse") return;
+    if (event.pointerType === "mouse" || event.target.closest("button")) return;
     surface.setPointerCapture(event.pointerId);
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.size === 2) {
@@ -3078,8 +3240,7 @@ function installPreviewGestures() {
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.size >= 2 && startDistance) {
       const next = Math.max(Number(els.previewZoom.min), Math.min(Number(els.previewZoom.max), startZoom * distance() / startDistance));
-      els.previewZoom.value = String(Math.round(next));
-      applyPreviewZoom();
+      setPreviewZoom(next);
     }
   }, { passive: false });
   const release = event => {
@@ -3091,8 +3252,7 @@ function installPreviewGestures() {
     if (!endedPinch && event.type === "pointerup" && event.pointerType !== "mouse") {
       const now = Date.now();
       if (now - lastTap < 320) {
-        els.previewZoom.value = Number(els.previewZoom.value) === 100 ? "200" : "100";
-        applyPreviewZoom();
+        setPreviewZoom(Number(els.previewZoom.value) === 100 ? 200 : 100);
         lastTap = 0;
       } else lastTap = now;
     }
@@ -3111,7 +3271,12 @@ function applyHelperFeatureAccess() {
     const isAdmin = currentReportRole === "Admin";
     const enabled = helperFeatureEnabled(key);
     if (toggle) toggle.hidden = !isAdmin;
-    if (input) input.checked = enabled;
+    if (input) {
+      input.checked = enabled;
+      // These switches send the full master settings. Never publish fallback defaults.
+      input.disabled = !developerSettingsLoaded;
+      input.title = developerSettingsLoaded ? "" : "Mastereinstellungen noch nicht geladen.";
+    }
     if (locked) locked.hidden = isAdmin || enabled;
     row.classList.toggle("is-helper-locked", !isAdmin && !enabled);
     if (button) button.disabled = !isAdmin && !enabled;
@@ -3183,7 +3348,30 @@ function buildExportPreview(preservePosition = false) {
   const scrollLeft = preservePosition ? els.previewPages.scrollLeft : 0;
   const scrollTop = preservePosition ? els.previewPages.scrollTop : 0;
   els.previewPages.replaceChildren();
-  const { layout, pages } = createA4Pages();
+  const download = document.querySelector("#preview-download");
+  let result;
+  try {
+    result = createA4Pages();
+  } catch (error) {
+    download.disabled = true;
+    els.previewPageStatus.textContent = "0 Seiten";
+    const hint = document.createElement("div");
+    hint.className = "preview-data-hint";
+    hint.setAttribute("role", "status");
+    hint.textContent = error.message;
+    if (state.hideEmptyClusters && state.parties.size && state.regions.size) {
+      const reset = document.createElement("button");
+      reset.type = "button";
+      reset.textContent = "Leere Gruppen wieder anzeigen";
+      reset.addEventListener("click", () => setHideEmptyClusters(false));
+      hint.append(reset);
+    }
+    els.previewPages.append(hint);
+    if (els.previewDialog?.open) syncPreviewToolbarMode();
+    return;
+  }
+  download.disabled = false;
+  const { layout, pages } = result;
   pages.forEach((page, index) => {
     page.classList.add("preview-sheet");
     page.style.aspectRatio = `${layout.width} / ${layout.height}`;
@@ -3192,7 +3380,7 @@ function buildExportPreview(preservePosition = false) {
   });
   els.previewPageStatus.textContent = `${pages.length} ${pages.length === 1 ? "Seite" : "Seiten"}`;
   syncUiColorControls();
-  if (els.previewDialog.open) applyPreviewZoom();
+  if (els.previewDialog.open) syncPreviewLayout();
   if (preservePosition) {
     els.previewPages.scrollLeft = scrollLeft;
     els.previewPages.scrollTop = scrollTop;
@@ -3206,30 +3394,34 @@ function scheduleOpenPreviewRefresh() {
   previewRefreshTimer = setTimeout(() => {
     if (!els.previewDialog.open) return;
     try { buildExportPreview(true); }
-    catch (error) { els.previewPageStatus.textContent = error.message; }
+    catch (error) { previewMessage(error.message, true); }
   }, 200);
 }
 
 function showExportPreview() {
-  if (els.previewDialog.open) return;
-  closePreviewOptions();
+  if (els.previewDialog.open) {
+    if (document.body.classList.contains("preview-split-active")) closeExportPreview();
+    return;
+  }
+  setPreviewOptions(false);
   buildExportPreview(false);
   els.previewDialog.showModal();
-  requestAnimationFrame(() => { syncPreviewToolbarMode(); applyPreviewZoom(); });
+  syncPreviewLayout();
 }
 
 async function exportA4(format) {
+  const fileKey = exportFileKey();
   const { layout, pages } = createA4Pages();
-  els.exportMessage.textContent = `${format === "pdf" ? "PDF" : "A4-PNG"} mit ${pages.length} ${pages.length === 1 ? "Seite" : "Seiten"} wird erstellt …`;
+  els.exportMessage.textContent = `${format === "pdf" ? "PDF" : "A4-" + format.toUpperCase()} mit ${pages.length} ${pages.length === 1 ? "Seite" : "Seiten"} wird erstellt …`;
   if (format === "pdf") {
     const jpegs = [];
     for (const page of pages) jpegs.push(new Uint8Array(await (await rasterizeA4Page(page, "image/jpeg", .94, layout)).arrayBuffer()));
-    await downloadBlob(pdfFromJpegs(jpegs, layout), `sonntagsfragen-${configurationCode()}.pdf`);
+    await downloadBlob(pdfFromJpegs(jpegs, layout), `sonntagsfragen-${fileKey}.pdf`);
   } else {
     for (let index = 0; index < pages.length; index += 1) {
       const mime = format === "jpeg" ? "image/jpeg" : "image/png";
       const extension = format === "jpeg" ? "jpg" : "png";
-      await downloadBlob(await rasterizeA4Page(pages[index], mime, format === "jpeg" ? .94 : undefined, layout), `sonntagsfragen-${configurationCode()}-seite-${index + 1}.${extension}`);
+      await downloadBlob(await rasterizeA4Page(pages[index], mime, format === "jpeg" ? .94 : undefined, layout), `sonntagsfragen-${fileKey}-seite-${index + 1}.${extension}`);
       await new Promise(resolve => setTimeout(resolve, 180));
     }
   }
@@ -3336,7 +3528,7 @@ async function reportRequest(path, options = {}) {
   });
   const payload = await response.json().catch(() => ({}));
   if (response.status === 401 && tokenAtRequest && tokenAtRequest === reportSessionToken) reportSessionExpiredHandler?.();
-  if (!response.ok) throw new Error(payload.error || "Die Reportfunktion ist momentan nicht erreichbar.");
+  if (!response.ok) throw Object.assign(new Error(payload.error || "Die Reportfunktion ist momentan nicht erreichbar."), { code: payload.code });
   return payload;
 }
 const runsInNativeReportApp = () => Boolean(window.MacApp || window.AndroidApp);
@@ -3382,9 +3574,14 @@ function noteReportSessionClick() {
 function storedReportSessionLastAction(stored) {
   return Number(stored?.lastActionAt || 0);
 }
-function mayRestoreReportSession(stored, now = Date.now()) {
+function storedReportSessionIdleMs(stored, now = Date.now()) {
   const lastActionAt = storedReportSessionLastAction(stored);
-  return Boolean(stored && /^[A-Za-z0-9_-]{43}$/.test(stored.token || "") && Number.isFinite(lastActionAt) && lastActionAt > 0 && lastActionAt <= now && now - lastActionAt < REPORT_SESSION_IDLE_MS);
+  if (!/^[A-Za-z0-9_-]{43}$/.test(stored?.token || "") || !Number.isFinite(lastActionAt) || lastActionAt <= 0 || lastActionAt > now) return null;
+  return now - lastActionAt;
+}
+function mayRestoreReportSession(stored, now = Date.now()) {
+  const idle = storedReportSessionIdleMs(stored, now);
+  return idle !== null && idle < REPORT_SESSION_IDLE_MS;
 }
 function setReportSession(session, method = session.authMethod) {
   const newToken = Boolean(session.token && session.token !== reportSessionToken);
@@ -3454,12 +3651,14 @@ let projectSettingsSnapshot = null;
 let settingsSlots = [];
 let settingsSlotLimit = 2;
 let standardSettingsSlot = 0;
-let personalSettingsSlot = 0;
-let alwaysUsePersonalSettings = false;
-let personalSettingsChoicePending = false;
+let personalPreferences = readPersonalPreferences({});
+let savedPreferences = personalPreferences;
+let preferenceSave = null;
+let settingsLoadId = 0;
+let settingsMutation = false;
 function captureSettingsSnapshot() {
   const ui = Object.fromEntries(UI_SETTING_KEYS.map(key => [key, key === "yAxisMode" ? yAxisMode : state[key]]));
-  const output = Object.fromEntries(OUTPUT_SETTING_KEYS.map(key => [key, key === "exportFormat" ? document.querySelector("#export-format").value : state[key]]));
+  const output = Object.fromEntries(OUTPUT_SETTING_KEYS.map(key => [key, key === "exportFormat" ? (document.querySelector("#export-format").value || "pdf") : state[key]]));
   return { ui, output };
 }
 function sanitizeSettingsSnapshot(value) {
@@ -3488,7 +3687,7 @@ function settingsCode(snapshot = captureSettingsSnapshot()) {
   return `S1.${btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`;
 }
 function decodeSettingsCode(code) {
-  if (/^[0-9A-Za-z]{13,32}$/.test(code)) return decodeProjectSettingsCode(code);
+  if (PROJECT_CODE_PATTERN.test(code)) return decodeProjectCode(code, { settingsOnly: true }).settings;
   if (!/^S1\.[A-Za-z0-9_-]{8,2048}$/.test(code)) throw new Error("Bitte einen gültigen Einstellungs- oder Projektcode eingeben.");
   const encoded = code.slice(3).replace(/-/g, "+").replace(/_/g, "/");
   try {
@@ -3496,17 +3695,7 @@ function decodeSettingsCode(code) {
     return sanitizeSettingsSnapshot(JSON.parse(new TextDecoder().decode(bytes)));
   } catch (error) { throw new Error("Der Einstellungscode ist beschädigt."); }
 }
-function decodeProjectSettingsCode(code) {
-  // Read the settings bits without applying the project's polls, parties or regions.
-  const baseCode = code.length >= 21 ? code.slice(0, -8) : code;
-  const partyCount = orderedChoiceCount(Object.keys(PARTY_META).length);
-  const regionCount = orderedChoiceCount(state.data.regions.length);
-  const legacySpace = regionCount * partyCount * 7n;
-  const value = base62Decode(baseCode);
-  const modeValue = value / legacySpace;
-  if (modeValue >= (1n << 54n) || (value % legacySpace) / (7n * partyCount) >= regionCount) {
-    throw new Error("Dieser Projektcode gehört nicht zu einer gültigen Konfiguration.");
-  }
+function settingsFromMode(modeValue, exportFormat) {
   const mode = Number(modeValue & 0xffffffffn);
   const decodeTone = shift => {
     const encoded = Number((modeValue >> shift) & 31n);
@@ -3531,6 +3720,7 @@ function decodeProjectSettingsCode(code) {
       yAxisMode: ["dynamic", "static", "off", "dynamic"][(mode >> 24) & 3]
     },
     output: {
+      ...(exportFormat ? { exportFormat } : {}),
       a4Mode: true,
       a4Orientation: mode & 128 ? "landscape" : mode & 64 ? "portrait" : "auto",
       a4DiagramFormat: ["auto", "1x1", "1x2", "1x3", "2x2", "2x3", "auto", "auto"][(mode >>> 29) & 7],
@@ -3551,6 +3741,13 @@ function applySettingsSnapshot(snapshot, { ui = true, output = true } = {}) {
     else state[key] = value;
   }
   state.a4Mode = true;
+  if (state.a4Orientation === "landscape" && state.a4DiagramFormat === "1x3") state.a4DiagramFormat = "1x2";
+  if (!state.showLabels) state.showSinceElection = false;
+  setCycleButton(els.changeMode, state.showSinceElection ? state.changeMode : "off", labelModeOptions.change);
+  setCycleButton(els.sinceElectionMode, state.sinceElectionMode, labelModeOptions.since);
+  setCycleButton(els.barNeonMode, state.barStyle, barStyleOptions);
+  setCycleButton(document.querySelector("#ui-color-mode"), state.chartTheme, chartThemeOptions);
+  syncUiColorControls();
   els.fullRegionNames.checked = !state.fullRegionNames;
   els.showSinceElection.checked = state.showSinceElection;
   els.showBrackets.checked = state.showBrackets;
@@ -3564,7 +3761,7 @@ function applySettingsSnapshot(snapshot, { ui = true, output = true } = {}) {
   setCycleButton(els.abbreviationMode, state.fullRegionNames ? "off" : "on", [["on", "An"], ["off", "Aus"]]);
   setCycleButton(els.regionLabelMode, state.regionLabelMode, labelModeOptions.rotation);
   setCycleButton(els.partyLabelMode, state.partyLabelMode, labelModeOptions.rotation);
-  setCycleButton(els.percentLabelMode, state.percentLabelMode, labelModeOptions.percent);
+  setCycleButton(els.percentLabelMode, state.showPercentValues ? state.percentLabelMode : "off", labelModeOptions.percent);
   setCycleButton(els.barColorMode, state.barColorMode, [["party", "Parteifarben"], ["lightblue", "Hellblau"], ["gray", "Grau"]]);
   setCycleButton(document.querySelector("#y-axis-mode"), yAxisMode, [["static", "Statisch"], ["dynamic", "Dynamisch"], ["off", "Aus"]]);
   setCycleButton(document.querySelector("#background-mode"), state.showBackground ? "on" : "off", [["on", "An"], ["off", "Aus"]]);
@@ -3573,9 +3770,16 @@ function applySettingsSnapshot(snapshot, { ui = true, output = true } = {}) {
   updateA4Controls();
   render(false);
 }
-function settingsDiffer(left, right) { return JSON.stringify(left) !== JSON.stringify(right); }
+function readPersonalPreferences(result) {
+  return {
+    personalSlot: Number(result.personalSlot) || 0,
+    alwaysUse: Boolean(result.alwaysUse),
+    keepCurrentSettings: !result.alwaysUse && Boolean(result.keepCurrentSettings)
+  };
+}
 function selectedPersonalSettings() {
-  return personalSettingsSlot ? settingsSlots.find(item => item.slot === personalSettingsSlot)?.settings || null : standardSettingsSnapshot;
+  const { personalSlot } = personalPreferences;
+  return personalSlot ? settingsSlots.find(item => item.slot === personalSlot)?.settings || null : standardSettingsSnapshot;
 }
 function personalSettingsDiffer(snapshot) {
   if (!snapshot) return false;
@@ -3583,13 +3787,93 @@ function personalSettingsDiffer(snapshot) {
   const current = captureSettingsSnapshot();
   return ["ui", "output"].some(section => Object.entries(normalized[section] || {}).some(([key, value]) => current[section][key] !== value));
 }
-async function savePersonalSettingsPreferences(slot = personalSettingsSlot, alwaysUse = alwaysUsePersonalSettings) {
-  await reportRequest("/settings/preferences", { method: "PUT", body: JSON.stringify({ personalSlot: slot, alwaysUse }) });
-  const saved = await reportRequest("/settings/slots", { cache: "no-store" });
-  if (Number(saved.personalSlot || 0) !== slot || Boolean(saved.alwaysUse) !== alwaysUse) throw new Error("Die persönliche Starteinstellung wurde nicht übernommen. Bitte erneut versuchen.");
-  personalSettingsSlot = slot;
-  alwaysUsePersonalSettings = alwaysUse;
-  renderSettingsSlots();
+function syncPersonalSettingsControls() {
+  const { personalSlot, alwaysUse, keepCurrentSettings } = personalPreferences;
+  document.querySelectorAll(".settings-personal-check").forEach(choice => {
+    choice.checked = Number(choice.value) === personalSlot;
+  });
+  document.querySelector("#settings-always-use").checked = alwaysUse;
+  document.querySelector("#settings-ask-again").hidden = !keepCurrentSettings;
+  document.querySelector("#settings-login-hint").textContent = alwaysUse
+    ? "Mein Start gilt auch beim Anmelden in einem laufenden Projekt."
+    : keepCurrentSettings ? "Beim Anmelden bleiben die Einstellungen des laufenden Projekts erhalten."
+    : "Bei abweichenden Projekteinstellungen erscheint beim Anmelden eine Rückfrage.";
+}
+function syncSettingsBusy() {
+  const busy = Boolean(settingsMutation || preferenceSave);
+  document.querySelector("#settings-save-open").disabled = busy;
+  document.querySelectorAll(".settings-slot-delete, .settings-global-check").forEach(control => {
+    control.disabled = busy || control.dataset.empty === "true";
+  });
+  document.querySelector("#settings-slot-list").inert = settingsMutation;
+  document.querySelector(".settings-login-choice").inert = settingsMutation;
+}
+
+// Keep the latest choice visible while writing complete snapshots in click order.
+// A response from a previous login must never change the next account's UI.
+function savePersonalSettingsPreferences(changes) {
+  const owner = currentReportIdentity;
+  if (!owner || settingsMutation) return Promise.resolve(false);
+  const next = readPersonalPreferences({ ...personalPreferences, ...changes });
+  personalPreferences = next;
+  syncPersonalSettingsControls();
+  const message = document.querySelector("#settings-message");
+  message.textContent = "Starteinstellung wird gespeichert …";
+  const write = async () => {
+    if (owner !== currentReportIdentity) return false;
+    try {
+      let result = await reportRequest("/settings/preferences", { method: "PUT", body: JSON.stringify(next) });
+      if (owner !== currentReportIdentity) return false;
+      // Previous workers acknowledged the write without returning the values.
+      if (result.personalSlot === undefined) result = await reportRequest("/settings/slots", { cache: "no-store" });
+      if (owner !== currentReportIdentity) return false;
+      const saved = readPersonalPreferences(result);
+      if (Object.keys(next).some(key => saved[key] !== next[key])) throw new Error("Die Starteinstellung wurde nicht übernommen.");
+      savedPreferences = saved;
+      if (personalPreferences === next) {
+        personalPreferences = saved;
+        message.textContent = "Starteinstellung gespeichert.";
+      }
+      return true;
+    } catch (error) {
+      if (owner === currentReportIdentity && personalPreferences === next) {
+        personalPreferences = savedPreferences;
+        syncPersonalSettingsControls();
+        message.textContent = "Speichern fehlgeschlagen. " + error.message;
+      }
+      return false;
+    }
+  };
+  const pending = (preferenceSave || Promise.resolve()).then(write).finally(() => {
+    if (preferenceSave !== pending) return;
+    preferenceSave = null;
+    syncSettingsBusy();
+  });
+  preferenceSave = pending;
+  syncSettingsBusy();
+  return pending;
+}
+async function applyLoginSettings(freshStart) {
+  const own = selectedPersonalSettings();
+  if (!own) return;
+  if (freshStart || personalPreferences.alwaysUse) {
+    applySettingsSnapshot(own);
+    return;
+  }
+  if (personalPreferences.keepCurrentSettings || !personalSettingsDiffer(own)) return;
+  const owner = currentReportIdentity;
+  const decision = await askPersonalSettingsOnLogin();
+  if (owner !== currentReportIdentity) return;
+  if (decision.own) applySettingsSnapshot(own);
+  if (!decision.remember) return;
+  const saved = await savePersonalSettingsPreferences({ alwaysUse: decision.own, keepCurrentSettings: !decision.own });
+  if (!saved && owner === currentReportIdentity) {
+    await openProjectActionDialog({
+      title: "Auswahl nicht gespeichert",
+      message: "Die Auswahl gilt für diese Anmeldung. Beim nächsten Mal wird erneut gefragt.",
+      choices: [{ value: "continue", label: "Weiter" }], showCancel: false
+    });
+  }
 }
 async function loadStandardSettings() {
   if (!reportApiUrl) return;
@@ -3598,23 +3882,82 @@ async function loadStandardSettings() {
   const { standard } = await response.json();
   standardSettingsSnapshot = standard?.settings ? sanitizeSettingsSnapshot(standard.settings) : initialSettingsSnapshot;
 }
+function resetAccountSettings() {
+  settingsLoadId++;
+  settingsSlots = [];
+  settingsSlotLimit = 0;
+  standardSettingsSlot = 0;
+  personalPreferences = savedPreferences = readPersonalPreferences({});
+  preferenceSave = null;
+  settingsMutation = false;
+  document.querySelector("#settings-slot-list").replaceChildren();
+  document.querySelector("#settings-save-slot").replaceChildren();
+  document.querySelector("#settings-input-code").value = "";
+  document.querySelector("#settings-name-input").value = "";
+  document.querySelector("#settings-message").textContent = "";
+  document.querySelector('input[name="settings-source"][value="current"]').checked = true;
+  document.querySelector("#settings-save-ui").checked = true;
+  document.querySelector("#settings-save-output").checked = true;
+}
 async function refreshSettingsSlots() {
-  if (currentReportRole) {
-    const result = await reportRequest("/settings/slots");
-    if (personalSettingsChoicePending) return;
-    settingsSlots = result.slots || [];
-    settingsSlotLimit = result.limit;
-    standardSettingsSlot = result.standardSlot;
-    personalSettingsSlot = result.personalSlot || 0;
-    alwaysUsePersonalSettings = Boolean(result.alwaysUse);
-  } else { settingsSlots = []; settingsSlotLimit = 0; standardSettingsSlot = 0; personalSettingsSlot = 0; alwaysUsePersonalSettings = false; }
+  if (!currentReportRole) {
+    resetAccountSettings();
+    renderSettingsSlots();
+    return;
+  }
+  const owner = currentReportIdentity;
+  const before = personalPreferences;
+  const loadId = ++settingsLoadId;
+  const result = await reportRequest("/settings/slots", { cache: "no-store" });
+  if (owner !== currentReportIdentity || loadId !== settingsLoadId) return;
+  settingsSlots = result.slots || [];
+  settingsSlotLimit = result.limit;
+  standardSettingsSlot = Number(result.standardSlot) || 0;
+  if (!preferenceSave && before === personalPreferences) {
+    personalPreferences = savedPreferences = readPersonalPreferences(result);
+  }
   renderSettingsSlots();
+}
+async function updateSettingsSlot(action, successMessage) {
+  const owner = currentReportIdentity;
+  if (!owner || settingsMutation || preferenceSave) return;
+  const message = document.querySelector("#settings-message");
+  settingsMutation = true;
+  syncSettingsBusy();
+  let changed = false;
+  try {
+    await action();
+    changed = true;
+    if (owner !== currentReportIdentity) return;
+    await refreshSettingsSlots();
+    if (owner !== currentReportIdentity) return;
+    await loadStandardSettings();
+    if (owner === currentReportIdentity) {
+      renderSettingsSlots();
+      message.textContent = successMessage;
+    }
+  } catch (error) {
+    if (owner !== currentReportIdentity) return;
+    if (["GLOBAL_OVERWRITE_REQUIRED", "GLOBAL_REPLACEMENT_REQUIRED"].includes(error.code)) {
+      // The global selection changed in another window. Never silently retry a write.
+      try { await refreshSettingsSlots(); } catch { /* Keep the original warning. */ }
+    }
+    if (owner !== currentReportIdentity) return;
+    renderSettingsSlots();
+    message.textContent = changed ? successMessage + " Aktualisierung fehlgeschlagen. " + error.message : error.message;
+  } finally {
+    if (owner === currentReportIdentity) {
+      settingsMutation = false;
+      syncSettingsBusy();
+    }
+  }
 }
 function renderSettingsSlots() {
   const guest = !currentReportRole;
   const list = document.querySelector(guest ? "#guest-settings-slot-list" : "#settings-slot-list");
   list.replaceChildren();
-  document.querySelector("#settings-slot-legend").textContent = currentReportRole === "Admin" ? "○ Mein Start · ○ Global" : "○ Mein Start";
+  document.querySelector("#settings-global-legend").hidden = currentReportRole !== "Admin";
+  list.classList.toggle("is-admin", currentReportRole === "Admin");
   const addRow = (label, snapshot, { slot = 0, removable = false, global = false, personal = false } = {}) => {
     const row = document.createElement("div"); row.className = "settings-slot-row";
     const use = document.createElement("button"); use.type = "button"; use.textContent = label; use.title = snapshot ? label : `${label} (überschreibbar)`;
@@ -3623,34 +3966,68 @@ function renderSettingsSlots() {
     row.append(use);
     if (personal) {
       const choice = document.createElement("input"); choice.type = "radio"; choice.name = "settings-personal-slot"; choice.className = "settings-personal-check";
-      choice.checked = slot === personalSettingsSlot; choice.disabled = !snapshot;
+      choice.value = String(slot);
+      choice.disabled = !snapshot;
       choice.title = "Als persönliche Starteinstellung wählen";
-      choice.setAttribute("aria-label", `${label} als persönliche Starteinstellung wählen`);
-      choice.addEventListener("change", async () => {
-        if (personalSettingsChoicePending) { renderSettingsSlots(); return; }
-        if (slot === personalSettingsSlot) return;
-        personalSettingsChoicePending = true;
-        try { await savePersonalSettingsPreferences(slot); document.querySelector("#settings-message").textContent = `${label} ist jetzt deine Starteinstellung.`; }
-        catch (error) { renderSettingsSlots(); document.querySelector("#settings-message").textContent = error.message; }
-        finally { personalSettingsChoicePending = false; }
-      }); row.append(choice);
+      choice.setAttribute("aria-label", label + " als persönliche Starteinstellung wählen");
+      choice.addEventListener("change", () => {
+        if (choice.checked && slot !== personalPreferences.personalSlot) savePersonalSettingsPreferences({ personalSlot: slot });
+      });
+      row.append(choice);
     }
     if (global) {
-      const mark = document.createElement("input"); mark.type = "radio"; mark.name = "settings-global-slot"; mark.className = "settings-global-check"; mark.checked = slot === standardSettingsSlot; mark.disabled = !snapshot; mark.title = "Als globalen Standard festlegen"; mark.setAttribute("aria-label", `${label} als globalen Standard festlegen`);
+      const mark = document.createElement("input");
+      mark.type = "radio";
+      mark.name = "settings-global-slot";
+      mark.className = "settings-global-check";
+      mark.checked = slot === standardSettingsSlot;
+      mark.dataset.empty = String(!snapshot);
+      mark.title = "Als globalen Standard festlegen";
+      mark.setAttribute("aria-label", label + " als globalen Standard festlegen");
       mark.addEventListener("change", async () => {
-        if (slot === standardSettingsSlot) return;
-        const confirmed = await openProjectActionDialog({ title: "UI global ändern?", choices: [{ value: "change", label: "Global ändern", danger: true }] });
+        if (!mark.checked || slot === standardSettingsSlot) return;
+        const owner = currentReportIdentity;
+        const confirmed = await openProjectActionDialog({
+          title: "UI global ändern?",
+          message: "„" + label + "“ wird der Standard für alle, die ohne persönliche Vorgabe starten.",
+          choices: [{ value: "change", label: "Global ändern", danger: true }]
+        });
+        if (owner !== currentReportIdentity) return;
         if (confirmed !== "change") { renderSettingsSlots(); return; }
-        try { await reportRequest("/settings/slots/standard", { method: "PUT", body: JSON.stringify({ slot }) }); await loadStandardSettings(); await refreshSettingsSlots(); }
-        catch (error) { renderSettingsSlots(); document.querySelector("#settings-message").textContent = error.message; }
-      }); row.append(mark);
+        await updateSettingsSlot(() => reportRequest("/settings/slots/standard", {
+          method: "PUT", body: JSON.stringify({ slot })
+        }), "Globaler Standard geändert.");
+      });
+      row.append(mark);
     }
     if (removable) {
-      const remove = document.createElement("button"); remove.type = "button"; remove.className = "settings-slot-delete"; remove.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v5m4-5v5"/></svg>'; remove.title = `Slot ${slot} löschen`; remove.setAttribute("aria-label", `Slot ${slot} löschen`); remove.disabled = !snapshot;
+      const locked = global && slot === standardSettingsSlot;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "settings-slot-delete";
+      remove.dataset.empty = String(!snapshot);
+      remove.classList.toggle("is-locked", locked);
+      remove.innerHTML = locked
+        ? '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/></svg>'
+        : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v5m4-5v5"/></svg>';
+      remove.title = locked ? "Globaler Standard geschützt" : label + " löschen";
+      remove.setAttribute("aria-label", remove.title);
       remove.addEventListener("click", async () => {
-        if (await openProjectActionDialog({ title: "Einstellungen löschen?", choices: [{ value: "delete", label: "Löschen", danger: true }] }) !== "delete") return;
-        await reportRequest(`/settings/slots/${slot}`, { method: "DELETE" }); await loadStandardSettings(); await refreshSettingsSlots();
-      }); row.append(remove);
+        if (locked) {
+          await openProjectActionDialog({
+            title: "Globaler Standard geschützt",
+            message: "Wähle zuerst bei einem anderen belegten Platz den roten Kreis für „Global“. Danach kannst du „" + label + "“ löschen.",
+            choices: [{ value: "back", label: "Zurück" }], showCancel: false
+          });
+          return;
+        }
+        const owner = currentReportIdentity;
+        const message = "„" + label + "“ wird gelöscht." + (slot === personalPreferences.personalSlot ? " Für „Mein Start“ gilt danach der Standard." : "");
+        const answer = await openProjectActionDialog({ title: "Einstellungen löschen?", message, choices: [{ value: "delete", label: "Löschen", danger: true }] });
+        if (answer !== "delete" || owner !== currentReportIdentity) return;
+        await updateSettingsSlot(() => reportRequest("/settings/slots/" + slot, { method: "DELETE" }), "Einstellungen gelöscht.");
+      });
+      row.append(remove);
     }
     list.append(row);
   };
@@ -3661,51 +4038,57 @@ function renderSettingsSlots() {
   if (projectSettingsSnapshot) addRow("Projektsettings", projectSettingsSnapshot);
   addRow("Standard", standardSettingsSnapshot || initialSettingsSnapshot, { personal: !guest });
   document.querySelector("#settings-editor").hidden = guest;
-  document.querySelector("#settings-always-use").checked = alwaysUsePersonalSettings;
+  syncPersonalSettingsControls();
+  syncSettingsBusy();
 }
 function askSettingsName() {
   const dialog = document.querySelector("#settings-name-dialog");
   const name = document.querySelector("#settings-name-input");
   const slots = document.querySelector("#settings-save-slot");
-  name.value = ""; slots.replaceChildren();
-  let selectedSlot = Array.from({ length: settingsSlotLimit }, (_, index) => index + 1).find(slot => !settingsSlots.some(item => item.slot === slot)) || 1;
-  for (let slot = 1; slot <= settingsSlotLimit; slot += 1) {
-    const saved = settingsSlots.find(item => item.slot === slot);
-    const button = document.createElement("button"); button.type = "button"; button.className = "settings-save-slot-button";
-    button.textContent = `${slot}. ${saved?.title || "Leer"}`;
-    button.setAttribute("aria-pressed", String(slot === selectedSlot));
-    button.addEventListener("click", () => {
-      selectedSlot = slot;
-      slots.querySelectorAll(".settings-save-slot-button").forEach(item => item.setAttribute("aria-pressed", String(item === button)));
-    });
-    slots.append(button);
-  }
+  name.value = "";
+  renderSaveSlots(slots, settingsSlots, settingsSlotLimit, (slot, saved) => {
+    const global = slot === standardSettingsSlot ? " · Global" : "";
+    return slot + ". " + (saved?.title || "Leer") + global;
+  });
+  dialog.returnValue = "";
   dialog.showModal(); requestAnimationFrame(() => name.focus());
-  return new Promise(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue === "save" ? { title: name.value.trim(), slot: selectedSlot } : null), { once: true }));
+  return new Promise(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue === "save" ? { title: name.value.trim(), slot: Number(slots.querySelector('[aria-pressed="true"]').value) } : null), { once: true }));
 }
 async function saveSettingsSlot() {
   const message = document.querySelector("#settings-message");
+  message.textContent = "";
   const source = document.querySelector('input[name="settings-source"]:checked')?.value;
   const snapshot = source === "code" ? decodeSettingsCode(document.querySelector("#settings-input-code").value.trim()) : captureSettingsSnapshot();
   const ui = document.querySelector("#settings-save-ui").checked;
   const output = document.querySelector("#settings-save-output").checked;
   if (!ui && !output) throw new Error("Bitte UI und/oder Ausgabe auswählen.");
   const selected = { ui: ui ? snapshot.ui : {}, output: output ? snapshot.output : {} };
+  if (!Object.keys(selected.ui).length && !Object.keys(selected.output).length) throw new Error("Der Code enthält für diese Auswahl keine Einstellungen.");
+  const owner = currentReportIdentity;
+  if (!owner || settingsMutation || preferenceSave) return;
+  const cancelled = () => {
+    if (owner === currentReportIdentity) message.textContent = "Speichern abgebrochen.";
+  };
   const choice = await askSettingsName();
-  if (!choice) return;
+  if (!choice || owner !== currentReportIdentity) return cancelled();
   if (!choice.title) throw new Error("Bitte eine Bezeichnung eingeben.");
-  if (settingsSlots.some(item => item.slot === choice.slot)) {
-    if (currentReportRole === "Admin" && choice.slot === standardSettingsSlot) {
-      if (!await confirmGlobalSettingsOverwrite()) return;
-    } else {
-      const confirmed = await openProjectActionDialog({ title: "Einstellungen überschreiben?", choices: [{ value: "overwrite", label: "Überschreiben", danger: true }] });
-      if (confirmed !== "overwrite") return;
-    }
+  const existing = settingsSlots.find(item => item.slot === choice.slot);
+  const payload = { title: choice.title, settings: selected };
+  if (currentReportRole === "Admin" && choice.slot === standardSettingsSlot) {
+    if (!await confirmGlobalSettingsOverwrite(existing?.title || choice.title)) return cancelled();
+    payload.confirmGlobalOverwrite = true;
+  } else if (existing) {
+    const confirmed = await openProjectActionDialog({
+      title: "Einstellungen überschreiben?",
+      message: "„" + existing.title + "“ wird durch „" + choice.title + "“ ersetzt.",
+      choices: [{ value: "overwrite", label: "Überschreiben", danger: true }]
+    });
+    if (confirmed !== "overwrite") return cancelled();
   }
-  await reportRequest(`/settings/slots/${choice.slot}`, { method: "PUT", body: JSON.stringify({ title: choice.title, settings: selected }) });
-  if (currentReportRole === "Admin" && choice.slot === standardSettingsSlot) await loadStandardSettings();
-  await refreshSettingsSlots();
-  message.textContent = `${choice.title} gespeichert.`;
+  if (owner !== currentReportIdentity) return;
+  await updateSettingsSlot(() => reportRequest("/settings/slots/" + choice.slot, {
+    method: "PUT", body: JSON.stringify(payload)
+  }), choice.title + " gespeichert.");
 }
 
 const notificationRegions = Object.keys(REGION_CODES);
@@ -3822,15 +4205,18 @@ async function loadNotificationHistory() {
 }
 
 const developerFeatures = [
-  ["intro", "Intro"], ["deviceForce", "Geräteforce"], ["tabMode", "Reitermodus"], ["dataUpdate", "Datenupdate"],
+  ["intro", "Intro"], ["deviceForce", "Startansicht"], ["tabMode", "Reitermodus"], ["dataUpdate", "Datenupdate"],
   ["pollDateSelection", "Umfragen: Zeitmodi"],
   ["abbreviations", "Abkürzungen"], ["sinceElection", "Veränderung"],
   ["labels", "Beschriftungen"], ["regionLabelMode", "Beschriftung: Parlamente"], ["partyLabelMode", "Beschriftung: Parteien"], ["percentLabelMode", "Beschriftung: Prozentwerte"], ["sinceElectionMode", "Beschriftung: Veränderungsfarbe"],
   ["barColors", "Balken"], ["barColorMode", "Balken: Farbe"], ["barNeon", "Balken: Stil"], ["percentValues", "Prozentwerte"],
-  ["lut", "LUT"], ["yAxisMode", "LUT: Y-Achse"], ["background", "LUT: Hintergrund"], ["brackets", "LUT: Klammern"], ["viewSize", "Zoom"], ["uiScale", "Bediengrößen-Regler"], ["fullscreen", "Vollbild"], ["fullscreenDefault", "Vollbild standard"], ["preview", "Vorschau"],
-  ["a4Output", "A4-Ausgabe"], ["a4DiagramFormat", "A4-Diagrammformat"], ["export3d", "3D (für Grafikausgabe)"]
+  ["lut", "LUT"], ["yAxisMode", "LUT: Y-Achse"], ["background", "LUT: Hintergrund"], ["brackets", "LUT: Klammern"], ["viewSize", "Diagrammzoom"], ["uiScale", "Größe der Bedienelemente"],
+  ["preview", "Vorschau"], ["a4DiagramFormat", "A4-Diagrammformat"], ["export3d", "3D (für Grafikausgabe)"]
 ];
+const developerWidths = { mobile: "Bis 900 px", desktop: "Über 900 px" };
+const developerVisibilityOnly = new Set(["preview", "a4DiagramFormat"]);
 const developerFeatureOptions = {
+  deviceForce: [["desktop", "Desktop"], ["mobile", "Mobil"]],
   regionLabelMode: [["auto", "Auto"], ["0", "0°"], ["90", "90°"], ["off", "Aus"]],
   partyLabelMode: [["auto", "Auto"], ["0", "0°"], ["90", "90°"], ["off", "Aus"]],
   percentLabelMode: [["with", "Mit %"], ["without", "Ohne %"], ["off", "Aus"]],
@@ -3849,6 +4235,8 @@ const defaultDeveloperSettings = () => {
     desktop: Object.fromEntries(developerFeatures.map(([key]) => [key, { visible: true, value: developerDefaultValue(key, "desktop") }]))
   };
   ["mobile", "desktop"].forEach(platform => {
+    // Older clients still expect these fields. This UI always uses full screen and A4.
+    for (const key of ["fullscreen", "fullscreenDefault", "a4Output"]) defaults[platform][key] = { visible: true, value: true };
     defaults[platform].helperAppAccess = { visible: false, value: false };
     ["helperAndroidAccess", "helperMacAccess", "helperIntroAccess"].forEach(key => { defaults[platform][key] = { visible: false, value: false }; });
   });
@@ -3856,45 +4244,44 @@ const defaultDeveloperSettings = () => {
 };
 let developerSettings = defaultDeveloperSettings();
 let publicDeveloperSettingsPromise;
+let developerSaveTimer = null;
+let developerSaveQueue = Promise.resolve();
+let developerRevision = 0;
+let developerSettingsLoaded = false;
+let developerReadFailed = false;
 const completeDeveloperSettings = input => {
   const defaults = defaultDeveloperSettings();
-  ["mobile", "desktop"].forEach(platform => developerFeatures.forEach(([key]) => {
-    if (input?.[platform]?.[key]) defaults[platform][key] = input[platform][key];
-  }));
-  ["mobile", "desktop"].forEach(platform => {
-    const entry = defaults[platform].barNeon;
-    if (typeof entry.value === "boolean") entry.value = entry.value ? "neon" : "matt";
-  });
-  ["mobile", "desktop"].forEach(platform => {
-    if (input?.[platform]?.helperAppAccess) defaults[platform].helperAppAccess = input[platform].helperAppAccess;
-    ["helperAndroidAccess", "helperMacAccess", "helperIntroAccess"].forEach(key => {
-      if (input?.[platform]?.[key]) defaults[platform][key] = input[platform][key];
-    });
-  });
-  if (!input?.mobile?.tabMode || !input?.desktop?.tabMode) {
-    try {
-      const local = JSON.parse(localStorage.getItem("developer-tab-mode") || "null");
-      if (local) ["mobile", "desktop"].forEach(platform => { if (typeof local[platform] === "boolean") defaults[platform].tabMode.value = local[platform]; });
-    } catch (error) { /* Ungültige alte lokale Einstellung ignorieren. */ }
+  // Only migrate local settings on the first successful load. Later partial
+  // responses must preserve the last valid value for each missing field.
+  const legacy = key => {
+    if (developerSettingsLoaded) return null;
+    try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
+  };
+  const tabMode = legacy("developer-tab-mode");
+  const helperApp = legacy("helper-app-access");
+  const helperFeatures = legacy("helper-feature-access");
+  let received = false;
+  for (const platform of Object.keys(defaults)) {
+    for (const key of Object.keys(defaults[platform])) {
+      const current = developerSettings[platform][key];
+      const incoming = input?.[platform]?.[key];
+      if (incoming === undefined) {
+        const old = key === "tabMode" ? tabMode?.[platform] : key === "helperAppAccess" ? helperApp
+          : key.startsWith("helper") ? helperFeatures?.[key] : null;
+        defaults[platform][key] = { ...current, value: typeof old === "boolean" ? old : current.value };
+        continue;
+      }
+      let value = incoming?.value;
+      if (key === "barNeon" && typeof value === "boolean") value = value ? "neon" : "matt";
+      const options = developerFeatureOptions[key];
+      const valid = options ? options.some(([id]) => id === value) || (key === "sinceElectionMode" && value === "off")
+        : typeof value === "boolean";
+      if (!valid || typeof incoming?.visible !== "boolean") throw new Error("Ungültige Mastereinstellungen.");
+      defaults[platform][key] = { visible: incoming.visible, value };
+      received = true;
+    }
   }
-  if (!input?.mobile?.fullscreenDefault || !input?.desktop?.fullscreenDefault) {
-    try {
-      const local = JSON.parse(localStorage.getItem("developer-fullscreen-default") || "null");
-      if (local) ["mobile", "desktop"].forEach(platform => { if (typeof local[platform] === "boolean") defaults[platform].fullscreenDefault.value = local[platform]; });
-    } catch (error) { /* Ungültige lokale Einstellung ignorieren. */ }
-  }
-  if (!input?.mobile?.helperAppAccess || !input?.desktop?.helperAppAccess) {
-    try {
-      const local = JSON.parse(localStorage.getItem("helper-app-access") || "null");
-      if (typeof local === "boolean") ["mobile", "desktop"].forEach(platform => { defaults[platform].helperAppAccess.value = local; });
-    } catch (error) { /* Ungültige lokale Einstellung ignorieren. */ }
-  }
-  try {
-    const local = JSON.parse(localStorage.getItem("helper-feature-access") || "null");
-    if (local) ["mobile", "desktop"].forEach(platform => ["helperAndroidAccess", "helperMacAccess", "helperIntroAccess"].forEach(key => {
-      if (!input?.[platform]?.[key] && typeof local[key] === "boolean") defaults[platform][key].value = local[key];
-    }));
-  } catch (error) { /* Ungültige lokale Einstellung ignorieren. */ }
+  if (!received) throw new Error("Mastereinstellungen fehlen.");
   return defaults;
 };
 
@@ -3902,74 +4289,142 @@ const helperFeatureEnabled = key => Boolean(developerSettings.mobile[key]?.value
 loadAppRelease();
 
 async function fetchDeveloperSettings(force = false) {
+  if (developerSaveTimer !== null) return developerSettings;
   if (force) publicDeveloperSettingsPromise = null;
-  if (!publicDeveloperSettingsPromise) publicDeveloperSettingsPromise = fetch(`${reportApiUrl}/settings/developer?update=${Date.now()}`, { cache: "no-store" })
-    .then(async response => {
-      const payload = await response.json();
-      if (!response.ok || !payload.settings) throw new Error("Entwicklereinstellungen sind nicht erreichbar.");
-      return completeDeveloperSettings(payload.settings);
-    })
-    .catch(() => defaultDeveloperSettings());
-  developerSettings = await publicDeveloperSettingsPromise;
-  return developerSettings;
+  if (!publicDeveloperSettingsPromise) {
+    const request = fetch(`${reportApiUrl}/settings/developer?update=${Date.now()}`, { cache: "no-store" })
+      .then(async response => {
+        if (!response.ok) throw new Error("Mastereinstellungen sind nicht erreichbar.");
+        const payload = await response.json();
+        if (request === publicDeveloperSettingsPromise) {
+          developerSettings = completeDeveloperSettings(payload.settings);
+          developerSettingsLoaded = true;
+          developerReadFailed = false;
+        }
+        return developerSettings;
+      })
+      .catch(() => {
+        if (request === publicDeveloperSettingsPromise) developerReadFailed = true;
+        return developerSettings;
+      });
+    publicDeveloperSettingsPromise = request;
+  }
+  return publicDeveloperSettingsPromise;
 }
 
-async function refreshDeveloperSettings() {
-  const previous = JSON.stringify(developerSettings);
-  await fetchDeveloperSettings(true);
-  if (JSON.stringify(developerSettings) === previous) return;
-  applyDeveloperSettings();
-  if (state.data) render(false);
+async function refreshDeveloperSettings(opening = false) {
+  if (developerSaveTimer !== null) return;
+  const previous = platformDeveloperSettings();
+  const previousAll = developerSettings;
+  const wasLoaded = developerSettingsLoaded;
+  const failedBefore = developerReadFailed;
+  const pending = fetchDeveloperSettings(true);
+  const request = publicDeveloperSettingsPromise;
+  await pending;
+  if (request !== publicDeveloperSettingsPromise) return;
+  const different = wasLoaded !== developerSettingsLoaded || JSON.stringify(developerSettings) !== JSON.stringify(previousAll);
+  if (!different && !opening && failedBefore === developerReadFailed) return;
+  const current = platformDeveloperSettings();
+  if (developerFeatures.some(([key]) => current[key].visible !== previous[key].visible
+    || (!developerVisibilityOnly.has(key) && current[key].value !== previous[key].value))) {
+    applyDeveloperSettings(previous);
+    if (state.data) render(false);
+  }
+  if ((different || failedBefore !== developerReadFailed) && currentReportRole) applyHelperFeatureAccess();
   const panel = document.querySelector("#report-developer");
-  if (panel && !panel.hidden && currentReportRole) renderDeveloperSettings(currentReportRole !== "Admin");
+  if (panel && !panel.hidden && currentReportRole) {
+    const message = document.querySelector("#report-developer-message");
+    if (developerReadFailed) message.textContent = developerSettingsLoaded
+      ? "Abruf fehlgeschlagen. Die zuletzt geladenen Vorgaben bleiben sichtbar."
+      : "Die Mastereinstellungen konnten nicht geladen werden.";
+    else if (opening || failedBefore) message.textContent = "";
+    if (!developerSettingsLoaded) document.querySelector("#report-developer-list").replaceChildren();
+    else if (opening || different || failedBefore) renderDeveloperSettings(currentReportRole !== "Admin");
+  }
 }
 
 function platformDeveloperSettings() {
   return developerSettings[startsMobile ? "mobile" : "desktop"];
 }
 
-function applyDeveloperSettings() {
+let dataUpdatePending = false;
+function syncDataUpdateButtons() {
+  const disabled = dataUpdatePending || !platformDeveloperSettings().dataUpdate.value;
+  els.updateData.disabled = disabled;
+  els.reportUpdateData.disabled = disabled;
+}
+
+function applyDeveloperSettings(previous = null) {
   const settings = platformDeveloperSettings();
   const setVisible = (selector, visible) => {
     const node = document.querySelector(selector);
     if (node) node.hidden = !visible;
   };
-  state.mobileView = settings.deviceForce.value === "mobile";
-  state.electionDates = !state.mobileView;
-  state.fullRegionNames = !settings.abbreviations.value;
-  state.showBrackets = Boolean(settings.brackets.value);
-  setLabelsEnabled(settings.labels.value);
-  state.showSinceElection = state.showLabels && Boolean(settings.sinceElection.value);
-  state.regionLabelMode = settings.regionLabelMode.value;
-  state.partyLabelMode = settings.partyLabelMode.value;
-  state.percentLabelMode = settings.percentLabelMode.value;
-  state.sinceElectionMode = settings.sinceElectionMode.value === "gray" ? "gray" : "color";
-  if (!state.showLabels) {
-    state.showSinceElection = false;
+  const changed = key => !previous || previous[key]?.value !== settings[key]?.value;
+  if (changed("deviceForce")) {
+    state.mobileView = settings.deviceForce.value === "mobile";
+    state.electionDates = !state.mobileView;
   }
-  state.barColors = Boolean(settings.barColors.value);
-  state.barColorMode = settings.barColorMode.value;
-  setBarStyle(settings.barNeon.value);
-  state.showPercentValues = Boolean(settings.percentValues.value);
-  state.showPercentValues = state.showPercentValues && state.percentLabelMode !== "off";
-  setPollTimeMode(settings.pollDateSelection.value ? "free" : "current");
-  state.showLut = Boolean(settings.lut.value);
-  yAxisMode = settings.yAxisMode.value;
+  if (changed("abbreviations")) state.fullRegionNames = !settings.abbreviations.value;
+  if (changed("brackets")) state.showBrackets = Boolean(settings.brackets.value);
+  if (changed("labels")) setLabelsEnabled(settings.labels.value);
+  if (changed("sinceElection")) state.showSinceElection = state.showLabels && Boolean(settings.sinceElection.value);
+  if (changed("regionLabelMode")) state.regionLabelMode = settings.regionLabelMode.value;
+  if (changed("partyLabelMode")) state.partyLabelMode = settings.partyLabelMode.value;
+  if (changed("percentLabelMode")) state.percentLabelMode = settings.percentLabelMode.value;
+  if (changed("sinceElectionMode")) state.sinceElectionMode = settings.sinceElectionMode.value === "gray" ? "gray" : "color";
+  if (changed("barColors")) state.barColors = Boolean(settings.barColors.value);
+  if (changed("barColorMode")) state.barColorMode = settings.barColorMode.value;
+  if (changed("barNeon")) setBarStyle(settings.barNeon.value);
+  if (changed("percentValues") || changed("percentLabelMode")) {
+    state.showPercentValues = Boolean(settings.percentValues.value) && state.percentLabelMode !== "off";
+  }
+  if (changed("pollDateSelection")) {
+    setPollTimeMode(settings.pollDateSelection.value ? "free" : "current");
+    if (previous && state.data) updatePollOptions();
+  }
+  if (changed("lut")) state.showLut = Boolean(settings.lut.value);
+  if (changed("yAxisMode")) yAxisMode = settings.yAxisMode.value;
   setCycleButton(document.querySelector("#y-axis-mode"), yAxisMode, [["static", "Statisch"], ["dynamic", "Dynamisch"], ["off", "Aus"]]);
-  state.showBackground = Boolean(settings.background.value);
-  state.viewSizeEnabled = Boolean(settings.viewSize.value);
-  state.viewZoomEnabled = state.viewSizeEnabled;
+  if (changed("background")) state.showBackground = Boolean(settings.background.value);
+  if (changed("viewSize")) {
+    state.viewSizeEnabled = Boolean(settings.viewSize.value);
+    state.viewZoomEnabled = state.viewSizeEnabled;
+  }
   els.viewZoomEnabled.checked = state.viewZoomEnabled;
-  state.fullscreenEnabled = true;
-  els.fullscreenEnabled.checked = state.fullscreenEnabled;
-  state.fullscreenDefault = true;
-  state.a4Mode = true;
-  state.export3d = Boolean(settings.export3d.value);
-  state.tabMode = Boolean(settings.tabMode?.value);
+  if (!previous) {
+    state.fullscreenEnabled = true;
+    els.fullscreenEnabled.checked = true;
+    state.fullscreenDefault = true;
+    state.a4Mode = true;
+  }
+  if (changed("export3d")) state.export3d = Boolean(settings.export3d.value);
+  if (changed("tabMode")) state.tabMode = Boolean(settings.tabMode?.value);
+  if (previous) {
+    // A live update must leave the switches in sync with what the chart shows.
+    els.mobileView.checked = state.mobileView;
+    els.electionDates.checked = state.electionDates;
+    els.fullRegionNames.checked = !state.fullRegionNames;
+    els.showSinceElection.checked = state.showSinceElection;
+    els.showBrackets.checked = state.showBrackets;
+    els.showBarColors.checked = state.barColors;
+    els.showLut.checked = state.showLut;
+    els.showBackground.checked = state.showBackground;
+    els.showPercentValues.checked = state.showPercentValues;
+    document.querySelector("#export-3d").checked = state.export3d;
+    setCycleButton(els.abbreviationMode, state.fullRegionNames ? "off" : "on", [["on", "An"], ["off", "Aus"]]);
+    setCycleButton(els.regionLabelMode, state.regionLabelMode, labelModeOptions.rotation);
+    setCycleButton(els.partyLabelMode, state.partyLabelMode, labelModeOptions.rotation);
+    setCycleButton(els.percentLabelMode, state.showPercentValues ? state.percentLabelMode : "off", labelModeOptions.percent);
+    setCycleButton(document.querySelector("#background-mode"), state.showBackground ? "on" : "off", [["on", "An"], ["off", "Aus"]]);
+    setCycleButton(document.querySelector("#brackets-mode"), state.showBrackets ? "on" : "off", [["on", "An"], ["off", "Aus"]]);
+  }
   document.querySelector("#header-tab-mode-setting").hidden = !settings.tabMode?.visible;
   updateSelectionTabMode();
   setVisible("#chart-settings .view-switch", settings.deviceForce.visible);
+  setVisible("#fullscreen-report-tools .view-switch", settings.deviceForce.visible);
   setVisible("#update-data", settings.dataUpdate.visible);
+  setVisible("#report-update-data", settings.dataUpdate.visible);
   setVisible(".poll-time-switch", settings.pollDateSelection.visible);
   setVisible("#abbreviation-mode", settings.abbreviations.visible);
   setVisible("#brackets-mode", settings.brackets.visible);
@@ -3992,17 +4447,19 @@ function applyDeveloperSettings() {
   if (!settings.uiScale.visible || !settings.uiScale.value) {
     const uiScalePanel = document.querySelector("#ui-scale-panel");
     if (uiScalePanel) uiScalePanel.hidden = true;
+    uiScaleToggle?.setAttribute("aria-expanded", "false");
+    document.body.classList.remove("ui-scale-open");
   }
-  els.viewZoomControls.hidden = !settings.viewSize.visible || !state.viewZoomEnabled;
-  setVisible(".fullscreen-choice", settings.fullscreen.visible);
-  els.fullscreenEnter.hidden = !settings.fullscreen.visible || !state.fullscreenEnabled;
+  setChartZoomOpen(!els.viewZoomControls.hidden, settings.viewSize.visible);
+  setVisible(".fullscreen-choice", false);
+  els.fullscreenEnter.hidden = true;
   setVisible("#preview-export", settings.preview.visible);
   setVisible("#fullscreen-output-toggle", settings.preview.visible);
   document.querySelector("#a4-diagram-format-settings").hidden = !settings.a4DiagramFormat.visible;
   document.querySelector("#preview-a4-format").hidden = !settings.a4DiagramFormat.visible;
   const export3dChoice = document.querySelector("#export-3d")?.closest(".ui-3d-option");
   if (export3dChoice) export3dChoice.hidden = !settings.export3d.visible;
-  els.updateData.disabled = !settings.dataUpdate.value;
+  syncDataUpdateButtons();
   els.viewSizeDown.disabled = !state.viewSizeEnabled;
   els.viewSizeUp.disabled = !state.viewSizeEnabled;
   els.viewWidthDown.disabled = !state.viewSizeEnabled;
@@ -4010,7 +4467,7 @@ function applyDeveloperSettings() {
   els.fullscreenEnter.disabled = !state.fullscreenEnabled;
   setCycleButton(els.barColorMode, state.barColorMode, [["party", "Parteifarben"], ["lightblue", "Hellblau"], ["gray", "Grau"]]);
   setCycleButton(els.barNeonMode, state.barStyle, barStyleOptions);
-  setFullscreenView(true);
+  if (!previous) setFullscreenView(true);
   applyViewMode();
 }
 
@@ -4019,7 +4476,11 @@ function renderDeveloperSettings(readOnly) {
   list.replaceChildren();
   const head = document.createElement("div");
   head.className = "developer-head";
-  head.innerHTML = "<span>Funktion</span><span>Mobil &amp; App</span><span>Desktop</span>";
+  for (const text of ["Funktion", ...Object.values(developerWidths)]) {
+    const heading = document.createElement("span");
+    heading.textContent = text;
+    head.append(heading);
+  }
   list.append(head);
   developerFeatures.forEach(([key, label]) => {
     const row = document.createElement("div");
@@ -4027,94 +4488,113 @@ function renderDeveloperSettings(readOnly) {
     const title = document.createElement("strong");
     title.textContent = label;
     row.append(title);
-    ["mobile", "desktop"].forEach(platform => {
+    Object.entries(developerWidths).forEach(([platform, width]) => {
       const cell = document.createElement("div");
+      const setting = developerSettings[platform][key];
+      const options = developerFeatureOptions[key];
+      const visibilityOnly = developerVisibilityOnly.has(key);
       cell.className = "developer-platform";
-      cell.classList.toggle("is-hidden", !developerSettings[platform][key].visible);
-      cell.dataset.label = platform === "mobile" ? "Mobil & App" : "Desktop";
+      cell.classList.toggle("is-hidden", !setting.visible);
+      cell.dataset.label = width;
       if (readOnly) {
         cell.classList.add("developer-platform-readonly");
         const visibility = document.createElement("span");
-        visibility.className = `developer-readonly-state ${developerSettings[platform][key].visible ? "is-on" : "is-off"}`;
-        visibility.textContent = developerSettings[platform][key].visible ? "Sichtbar" : "Verborgen";
-        const value = document.createElement("span");
-        value.className = `developer-readonly-state ${key === "deviceForce" || developerFeatureOptions[key] || developerSettings[platform][key].value ? "is-on" : "is-off"}`;
-        value.textContent = key === "deviceForce"
-          ? (developerSettings[platform][key].value === "mobile" ? "Mobil" : "Desktop")
-          : developerFeatureOptions[key]
-            ? (developerFeatureOptions[key].find(([option]) => option === developerSettings[platform][key].value)?.[1] || developerSettings[platform][key].value)
-            : (developerSettings[platform][key].value ? "Aktiv" : "Inaktiv");
-        cell.append(visibility, value);
+        visibility.className = `developer-readonly-state ${setting.visible ? "is-on" : "is-off"}`;
+        visibility.textContent = setting.visible ? "Sichtbar" : "Verborgen";
+        cell.append(visibility);
+        if (!visibilityOnly) {
+          const value = document.createElement("span");
+          value.className = `developer-readonly-state ${setting.value ? "is-on" : "is-off"}`;
+          value.textContent = options ? (options.find(([id]) => id === setting.value)?.[1] || "Aus")
+            : (setting.value ? "Aktiv" : "Inaktiv");
+          cell.append(value);
+        }
         row.append(cell);
         return;
       }
+      const change = (field, next) => {
+        if (currentReportRole !== "Admin" || !developerSettingsLoaded) return;
+        const previous = structuredClone(developerSettings[platform]);
+        developerSettings[platform][key][field] = next;
+        saveDeveloperSettings();
+        if (platform === (startsMobile ? "mobile" : "desktop")) {
+          applyDeveloperSettings(previous);
+          if (state.data) render(false);
+        }
+      };
       const visibleLabel = document.createElement("label");
       visibleLabel.className = "developer-onoff";
       visibleLabel.title = "Funktion anzeigen";
       const visible = document.createElement("input");
       visible.type = "checkbox";
-      visible.checked = developerSettings[platform][key].visible;
-      visible.disabled = readOnly;
+      visible.checked = setting.visible;
+      visible.id = "master-visible-" + platform + "-" + key;
+      visible.setAttribute("aria-label", label + " anzeigen · " + width);
+      visible.addEventListener("change", () => {
+        cell.classList.toggle("is-hidden", !visible.checked);
+        change("visible", visible.checked);
+      });
       const track = document.createElement("span");
       visibleLabel.append(visible, track);
-      let value;
-      if (key === "deviceForce" || developerFeatureOptions[key]) {
-        value = document.createElement("select");
-        const options = key === "deviceForce" ? [["desktop", "Desktop"], ["mobile", "Mobil"]] : developerFeatureOptions[key];
+      cell.append(visibleLabel);
+      if (visibilityOnly) {
+        const caption = document.createElement("label");
+        caption.htmlFor = visible.id;
+        caption.textContent = "Sichtbar";
+        cell.append(caption);
+      } else if (options) {
+        const value = document.createElement("select");
         options.forEach(([optionValue, optionLabel]) => value.add(new Option(optionLabel, optionValue)));
-        value.value = developerSettings[platform][key].value;
+        value.value = setting.value;
+        value.setAttribute("aria-label", label + " · " + width);
+        value.addEventListener("change", () => change("value", value.value));
+        cell.append(value);
       } else {
         const valueLabel = document.createElement("label");
-        value = document.createElement("input");
+        const value = document.createElement("input");
         value.type = "checkbox";
-        value.checked = Boolean(developerSettings[platform][key].value);
+        value.checked = Boolean(setting.value);
+        value.setAttribute("aria-label", label + " aktiv · " + width);
+        value.addEventListener("change", () => change("value", value.checked));
         valueLabel.append(value, " Aktiv");
-        cell.append(visibleLabel, valueLabel);
+        cell.append(valueLabel);
       }
-      value.disabled = readOnly;
-      visible.addEventListener("change", () => {
-        developerSettings[platform][key].visible = visible.checked;
-        cell.classList.toggle("is-hidden", !visible.checked);
-        saveDeveloperSettings();
-        if (platform === (startsMobile ? "mobile" : "desktop")) { applyDeveloperSettings(); if (state.data) render(false); }
-      });
-      value.addEventListener("change", () => {
-        developerSettings[platform][key].value = key === "deviceForce" || developerFeatureOptions[key] ? value.value : value.checked;
-        saveDeveloperSettings();
-        if (platform === (startsMobile ? "mobile" : "desktop")) { applyDeveloperSettings(); if (state.data) render(false); }
-      });
-      if (key === "deviceForce" || developerFeatureOptions[key]) cell.append(visibleLabel, value);
       row.append(cell);
     });
     list.append(row);
   });
 }
 
-let developerSaveTimer;
 function saveDeveloperSettings() {
   clearTimeout(developerSaveTimer);
+  const revision = ++developerRevision;
+  // Invalidate reads started before this edit. Polling resumes after the
+  // latest save, even when another edit arrives during a slow request.
+  publicDeveloperSettingsPromise = null;
   const message = document.querySelector("#report-developer-message");
   message.textContent = "Änderungen werden gespeichert …";
-  developerSaveTimer = setTimeout(async () => {
-    try {
-      const pending = structuredClone(developerSettings);
-      localStorage.setItem("developer-tab-mode", JSON.stringify({ mobile: pending.mobile.tabMode.value, desktop: pending.desktop.tabMode.value }));
-      localStorage.setItem("developer-fullscreen-default", JSON.stringify({ mobile: pending.mobile.fullscreenDefault.value, desktop: pending.desktop.fullscreenDefault.value }));
-      localStorage.setItem("helper-feature-access", JSON.stringify(Object.fromEntries(["helperAndroidAccess", "helperMacAccess", "helperIntroAccess"].map(key => [key, Boolean(pending.mobile[key]?.value || pending.desktop[key]?.value)]))));
-      const payload = await reportRequest("/settings/developer", { method: "PATCH", body: JSON.stringify({ settings: developerSettings }) });
-      developerSettings = completeDeveloperSettings(payload.settings);
-      if (!payload.settings?.mobile?.tabMode) developerSettings.mobile.tabMode = pending.mobile.tabMode;
-      if (!payload.settings?.desktop?.tabMode) developerSettings.desktop.tabMode = pending.desktop.tabMode;
-      if (!payload.settings?.mobile?.fullscreenDefault) developerSettings.mobile.fullscreenDefault = pending.mobile.fullscreenDefault;
-      if (!payload.settings?.desktop?.fullscreenDefault) developerSettings.desktop.fullscreenDefault = pending.desktop.fullscreenDefault;
-      if (!payload.settings?.mobile?.helperAppAccess) developerSettings.mobile.helperAppAccess = pending.mobile.helperAppAccess;
-      if (!payload.settings?.desktop?.helperAppAccess) developerSettings.desktop.helperAppAccess = pending.desktop.helperAppAccess;
-      ["helperAndroidAccess", "helperMacAccess", "helperIntroAccess"].forEach(key => ["mobile", "desktop"].forEach(platform => {
-        if (!payload.settings?.[platform]?.[key]) developerSettings[platform][key] = pending[platform][key];
-      }));
-      publicDeveloperSettingsPromise = Promise.resolve(developerSettings);
-      message.textContent = "Einstellungen gespeichert.";
-    } catch (error) { message.textContent = error.message; }
+  developerSaveTimer = setTimeout(() => {
+    developerSaveQueue = developerSaveQueue.then(async () => {
+      if (revision !== developerRevision) return;
+      try {
+        const payload = await reportRequest("/settings/developer", { method: "PATCH", body: JSON.stringify({ settings: developerSettings }) });
+        if (revision !== developerRevision) return;
+        const saved = completeDeveloperSettings(payload.settings);
+        developerSettings = saved;
+        developerSettingsLoaded = true;
+        developerReadFailed = false;
+        publicDeveloperSettingsPromise = Promise.resolve(saved);
+        try {
+          localStorage.setItem("developer-tab-mode", JSON.stringify({ mobile: saved.mobile.tabMode.value, desktop: saved.desktop.tabMode.value }));
+          localStorage.setItem("helper-feature-access", JSON.stringify(Object.fromEntries(["helperAndroidAccess", "helperMacAccess", "helperIntroAccess"].map(key => [key, Boolean(saved.mobile[key]?.value || saved.desktop[key]?.value)]))));
+        } catch { /* Die globalen Vorgaben sind bereits gespeichert. */ }
+        message.textContent = "Einstellungen gespeichert.";
+      } catch (error) {
+        if (revision === developerRevision) message.textContent = error.message;
+      } finally {
+        if (revision === developerRevision) developerSaveTimer = null;
+      }
+    });
   }, 250);
 }
 
@@ -4305,35 +4785,92 @@ async function loadReportAccounts() {
   });
 }
 
+function todayInBerlin() {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const byType = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return [byType.year, byType.month, byType.day].join("-");
+}
+
+function validPollDate(day, today) {
+  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < "1996-01-01" || day > today) return false;
+  const time = Date.parse(day + "T00:00:00Z");
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
+}
+
 function normalizeData(data) {
-    data.polls = Object.fromEntries(Object.entries(data.polls).map(([region, rows]) => [region, rows.map(row => ({
-      date: row[0], institute: row[1], client: row[2],
-      values: Object.fromEntries(data.parties.map((party, index) => [party, row[3][index] || 0]))
-    }))]));
-    data.elections = Object.fromEntries(Object.entries(data.elections || {}).map(([region, row]) => [region, {
-      date: row[0], values: Object.fromEntries(data.parties.map((party, index) => [party, row[1][index] || 0])), represented: row[2] || []
-    }]));
-    return data;
+  // Keep the order used by project codes stable even if a file is incomplete.
+  const regions = Object.keys(REGION_CODES);
+  const parties = [...Object.keys(PARTY_META), ...Object.keys(OTHER_PARTIES)];
+  if (!Array.isArray(data?.parties) || parties.some((party, index) => data.parties[index] !== party)
+      || data.parties.length !== parties.length || !data.polls) throw new Error("Unbekanntes Datenformat.");
+  const today = todayInBerlin();
+  const valuesFor = (day, values) => {
+    if (!validPollDate(day, today) || !Array.isArray(values) || values.length !== parties.length
+      || values.some(value => !Number.isFinite(value) || value < 0 || value > 100)) return null;
+    // The four smaller parties are already included in Sonstige.
+    const main = values.slice(0, Object.keys(PARTY_META).length).filter(value => value > 0);
+    const dateAsNumber = Number(day.slice(8) + "." + day.slice(5, 7));
+    if (main.length < 2 || main.reduce((a, b) => a + b, 0) > 100 + main.length * .5
+      || main.filter(value => value === dateAsNumber).length >= 4) return null;
+    return Object.fromEntries(parties.map((party, index) => [party, values[index]]));
+  };
+  const polls = {}, elections = {}, dataStatus = {};
+  for (const region of regions) {
+    const status = { ...data.dataStatus?.[region] };
+    const seen = new Set();
+    polls[region] = [];
+    for (const row of Array.isArray(data.polls[region]) ? data.polls[region] : []) {
+      if (!Array.isArray(row) || row.length !== 4) continue;
+      const [date, institute, client, numbers] = row;
+      if (typeof institute !== "string" || !institute.trim() || institute.trim() === region || typeof client !== "string"
+        || /Wahlergebnis|(?:Bundestags|Landtags|Abgeordnetenhaus|Bürgerschafts)wahl/i.test(institute)) continue;
+      const values = valuesFor(date, numbers);
+      const key = JSON.stringify([date, institute.trim(), client.trim(), numbers]);
+      if (!values || seen.has(key)) continue;
+      seen.add(key);
+      polls[region].push({ date, institute, client, values });
+    }
+    polls[region].sort((a, b) => b.date.localeCompare(a.date));
+    if (!polls[region].length) status.polls = "missing";
+    const election = data.elections?.[region];
+    const values = Array.isArray(election) && valuesFor(election[0], election[1]);
+    if (values && Array.isArray(election[2]) && election[2].every(name => parties.includes(name))) {
+      elections[region] = { date: election[0], values, represented: election[2] };
+    } else status.elections = "missing";
+    if (Object.keys(status).length) dataStatus[region] = status;
+  }
+  if (!regions.some(region => polls[region].length)) throw new Error("Keine gültigen Umfragen in der Datendatei.");
+  return { ...data, regions, polls, elections, dataStatus };
 }
 
 async function fetchLatestData() {
-  const response = await fetch(`data/polls.json?update=${Date.now()}`, { cache: "no-store" });
-  if (!response.ok) throw new Error("Daten konnten nicht geladen werden");
+  const response = await fetch("data/polls.json?update=" + Date.now(), { cache: "no-store" });
+  if (!response.ok) throw new Error("Daten konnten nicht geladen werden.");
   const data = normalizeData(await response.json());
-  const retrievedAt = new Date();
-  const dateParts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit"
-  }).formatToParts(retrievedAt).filter(part => part.type !== "literal").map(part => [part.type, part.value]));
-  data.updated = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
-  data.updatedAt = retrievedAt.toISOString();
+  data.retrievedAt = new Date().toISOString();
   return data;
+}
+
+function dataNotes(regions) {
+  return [...regions].flatMap(region => {
+    const status = state.data.dataStatus?.[region];
+    if (!status) return [];
+    return ["polls", "elections"].flatMap(key => {
+      if (!status[key]) return [];
+      const label = region + (key === "polls" ? " · Umfragen" : " · Wahl");
+      if (status[key] === "missing") return [label + " nicht verfügbar"];
+      const asOf = status[key + "AsOf"]?.slice(0, 10);
+      return [label + (status[key] === "archive" ? " aus Archiv" : " aus früherem Stand") + (asOf ? " vom " + formatDate(asOf) : "")];
+    });
+  });
 }
 
 function updateHeaderTimestamp(data) {
   els.updated.textContent = formatDate(data.updated);
-  els.updatedTime.textContent = new Intl.DateTimeFormat("de-DE", {
+  els.updatedTime.textContent = data.updatedAt ? new Intl.DateTimeFormat("de-DE", {
     hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short", timeZone: "Europe/Berlin"
-  }).format(new Date(data.updatedAt));
+  }).format(new Date(data.updatedAt)) : "";
+  els.reportDataStand.textContent = ["Daten importiert am " + dataImportStamp(), "Zuletzt abgerufen am " + formatTimestamp(data.retrievedAt), ...dataNotes(data.regions)].join("\n");
 }
 
 async function startAppIntro() {
@@ -4636,7 +5173,8 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     let sharedConfigurationError = "";
     if (sharedConfiguration) {
       try {
-        applyConfigurationCode(sharedConfiguration, { nativeLayout: true });
+        projectSettingsSnapshot = applyConfigurationCode(sharedConfiguration, { nativeLayout: true });
+        renderSettingsSlots();
         els.codeMessage.textContent = "Geteilte Konfiguration übernommen.";
       } catch (error) {
         sharedConfigurationError = `Geteilter Link ungültig: ${error.message}`;
@@ -4645,11 +5183,11 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     }
     updateComparisonButtons();
     updateElectionVisibility();
-    updatePollOptions(true);
+    updatePollOptions();
     render();
-    document.querySelector("#code-input").addEventListener("submit", event => {
+    document.querySelector("#code-input").addEventListener("submit", async event => {
       event.preventDefault();
-      try { applyConfigurationCode(els.inputCode.value.trim()); els.codeMessage.textContent = "Konfiguration übernommen."; }
+      try { if (!await openProjectConfiguration(els.inputCode.value.trim())) return; els.codeMessage.textContent = "Konfiguration übernommen."; }
       catch (error) { els.codeMessage.textContent = error.message; }
     });
     const copyOutputCode = async () => {
@@ -4659,7 +5197,8 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     };
     document.querySelector("#copy-code").addEventListener("click", copyOutputCode);
     els.updateData.addEventListener("click", async () => {
-      els.updateData.disabled = true;
+      dataUpdatePending = true;
+      syncDataUpdateButtons();
       els.updateMessage.textContent = "";
       els.updateMessage.className = "";
       try {
@@ -4667,15 +5206,18 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
         state.data = freshData;
         updateHeaderTimestamp(freshData);
         updatePollSourceSelect();
-        updatePollOptions(false);
+        updatePollOptions();
         render(false);
-        els.updateMessage.textContent = "Update successfull";
+        els.updateMessage.textContent = "Daten neu geladen.";
         els.updateMessage.className = "success";
         setTimeout(() => { if (els.updateMessage.classList.contains("success")) { els.updateMessage.textContent = ""; els.updateMessage.className = ""; } }, 2600);
       } catch (error) {
-        els.updateMessage.textContent = "Update failed";
+        els.updateMessage.textContent = "Daten konnten nicht aktualisiert werden.";
         els.updateMessage.className = "error";
-      } finally { els.updateData.disabled = false; }
+      } finally {
+        dataUpdatePending = false;
+        syncDataUpdateButtons();
+      }
     });
     document.querySelector("#average-mode").addEventListener("change", event => {
       state.averageMode = event.currentTarget.checked;
@@ -4851,7 +5393,16 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     });
     els.viewZoomEnabled.addEventListener("change", event => {
       state.viewZoomEnabled = event.currentTarget.checked;
-      els.viewZoomControls.hidden = !state.viewZoomEnabled;
+      setChartZoomOpen(false);
+      render(false);
+    });
+    const zoomToggle = document.querySelector("#view-zoom-toggle");
+    const staticAxis = document.querySelector("#static-y-axis");
+    els.scroll.addEventListener("scroll", () => {
+      if (!staticAxis.hidden) staticAxis.style.transform = `translateY(${-els.scroll.scrollTop}px)`;
+    }, { passive: true });
+    zoomToggle.addEventListener("click", () => {
+      setChartZoomOpen(els.viewZoomControls.hidden);
       render(false);
     });
     els.fullscreenEnabled.addEventListener("change", async event => {
@@ -4891,6 +5442,12 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     });
     togglePanel(document.querySelector("#settings-toggle"), document.querySelector("#chart-settings"));
     const viewPanel = document.querySelector("#chart-view-settings");
+    // Reserve the actual bottom row, including expanded zoom and device insets.
+    const toolbar = document.querySelector("#chart-tools");
+    new ResizeObserver(() => {
+      const bottom = getComputedStyle(toolbar).gridRowStart === "2" ? toolbar.offsetHeight : 0;
+      document.body.style.setProperty("--chart-tools-bottom", bottom + "px");
+    }).observe(toolbar);
     const viewDismiss = document.querySelector("#view-menu-dismiss");
     const desktopViewButton = document.querySelector("#chart-view-settings-toggle");
     const setViewMenuOpen = open => {
@@ -4937,13 +5494,17 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     });
     els.fullscreenHelp.addEventListener("click", () => {
       els.reportMobileView.checked = state.mobileView;
-      els.reportDataStand.textContent = `Stand: ${els.updated.textContent}${els.updatedTime.textContent ? ` · ${els.updatedTime.textContent}` : ""}`;
       document.querySelector("#report-open").click();
     });
     const uiScaleToggle = document.querySelector("#ui-scale-toggle");
     const uiScalePanel = document.querySelector("#ui-scale-panel");
     const uiScaleRange = document.querySelector("#ui-scale-range");
     const uiScaleValue = document.querySelector("#ui-scale-value");
+    const setUiScaleOpen = open => {
+      uiScalePanel.hidden = !open;
+      document.body.classList.toggle("ui-scale-open", open);
+      uiScaleToggle.setAttribute("aria-expanded", String(open));
+    };
     // Keep the glass panel outside the chart's stacking context so headings can
     // never be painted over its border or contents.
     document.body.append(uiScalePanel);
@@ -4954,15 +5515,29 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
       uiScaleValue.textContent = `${percent} %`;
       localStorage.setItem("ui-control-scale", String(percent));
     };
-    applyUiScale(localStorage.getItem("ui-control-scale") || "100");
+    const storedUiScale = localStorage.getItem("ui-control-scale") || "100";
+    applyUiScale(storedUiScale);
+    if (Number(storedUiScale) !== 100) render(false);
     uiScaleToggle.addEventListener("click", event => {
       event.stopPropagation();
-      uiScalePanel.hidden = !uiScalePanel.hidden;
-      document.body.classList.toggle("ui-scale-open", !uiScalePanel.hidden);
-      uiScaleToggle.setAttribute("aria-expanded", String(!uiScalePanel.hidden));
+      setUiScaleOpen(uiScalePanel.hidden);
     });
     uiScalePanel.addEventListener("pointerdown", event => event.stopPropagation());
-    uiScaleRange.addEventListener("input", event => applyUiScale(event.currentTarget.value));
+    uiScaleRange.addEventListener("input", event => {
+      applyUiScale(event.currentTarget.value);
+      render(false);
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+      if (!uiScalePanel.hidden) {
+        setUiScaleOpen(false);
+        uiScaleToggle.focus();
+      } else if (!els.viewZoomControls.hidden) {
+        setChartZoomOpen(false);
+        render(false);
+        zoomToggle.focus();
+      }
+    });
     els.reportMobileView.addEventListener("change", event => {
       els.mobileView.checked = event.currentTarget.checked;
       els.mobileView.dispatchEvent(new Event("change", { bubbles: true }));
@@ -4981,11 +5556,7 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
       setViewMenuOpen(false);
     }, { capture: true });
     document.addEventListener("pointerdown", event => {
-      if (!uiScalePanel.hidden && event.target !== uiScaleToggle) {
-        uiScalePanel.hidden = true;
-        document.body.classList.remove("ui-scale-open");
-        uiScaleToggle.setAttribute("aria-expanded", "false");
-      }
+      if (!uiScalePanel.hidden && !uiScaleToggle.contains(event.target)) setUiScaleOpen(false);
       const labelsChoice = document.querySelector(".labels-choice");
       const closedLabelsSubmenu = labelsChoice.classList.contains("is-open") && !labelsChoice.contains(event.target);
       if (closedLabelsSubmenu) {
@@ -5037,25 +5608,38 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     });
     document.querySelector("#close-preview").addEventListener("click", closeExportPreview);
     document.querySelector("#preview-options-toggle").addEventListener("click", event => {
-      const menu = document.querySelector("#preview-extra-options");
-      const open = menu.classList.toggle("is-open");
-      event.currentTarget.setAttribute("aria-expanded", String(open));
+      setPreviewOptions(event.currentTarget.getAttribute("aria-expanded") !== "true");
     });
     els.previewDialog.addEventListener("click", event => {
-      if (!event.target.closest("#preview-extra-options, #preview-options-toggle")) closePreviewOptions();
+      if (!event.target.closest("#preview-extra-options, #preview-options-toggle")) setPreviewOptions(false);
+      if (!previewOnlyRequested && event.target === els.previewDialog && !document.body.classList.contains("preview-split-active")) closeExportPreview();
     });
-    window.addEventListener("resize", () => { if (els.previewDialog.open) syncPreviewToolbarMode(); });
-    new ResizeObserver(() => { if (els.previewDialog.open) syncPreviewToolbarMode(); }).observe(els.previewDialog);
+    window.addEventListener("resize", handlePreviewResize);
+    new ResizeObserver(syncPreviewLayout).observe(els.previewDialog);
+    document.fonts?.ready.then(syncPreviewToolbarMode);
     document.querySelector("#preview-split-toggle").addEventListener("click", () => setPreviewSplit(!document.body.classList.contains("preview-split-active")));
-    els.previewDialog.addEventListener("click", event => { if (!previewOnlyRequested && event.target === els.previewDialog && !document.body.classList.contains("preview-split-active")) closeExportPreview(); });
-    els.previewDialog.addEventListener("cancel", event => { if (previewOnlyRequested) event.preventDefault(); });
-    els.previewZoom.addEventListener("input", applyPreviewZoom);
+    const dismissPreview = () => {
+      const toggle = document.querySelector("#preview-options-toggle");
+      if (toggle.getAttribute("aria-expanded") === "true") {
+        setPreviewOptions(false);
+        toggle.focus({ preventScroll: true });
+      } else if (!previewOnlyRequested) closeExportPreview();
+    };
+    els.previewDialog.addEventListener("cancel", event => { event.preventDefault(); dismissPreview(); });
+    els.previewDialog.addEventListener("close", () => {
+      // Some browser back gestures dispatch a non-cancelable close request.
+      if (previewOnlyRequested && !els.previewDialog.open) els.previewDialog.showModal();
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || event.defaultPrevented || !els.previewDialog.open) return;
+      if (!event.target.closest("#export-preview-dialog, #preview-splitter")) return;
+      event.preventDefault();
+      dismissPreview();
+    });
+    els.previewZoom.addEventListener("input", () => setPreviewZoom(els.previewZoom.value));
     installPreviewGestures();
     installPreviewSplitter();
-    const changePreviewZoom = direction => {
-      els.previewZoom.value = String(Math.max(Number(els.previewZoom.min), Math.min(Number(els.previewZoom.max), Number(els.previewZoom.value) + direction * Number(els.previewZoom.step))));
-      applyPreviewZoom();
-    };
+    const changePreviewZoom = direction => setPreviewZoom(Number(els.previewZoom.value) + direction * Number(els.previewZoom.step));
     document.querySelector("#preview-zoom-out").addEventListener("click", () => changePreviewZoom(-1));
     document.querySelector("#preview-zoom-in").addEventListener("click", () => changePreviewZoom(1));
     document.querySelector("#preview-fit-width").addEventListener("click", fitPreviewWidth);
@@ -5085,6 +5669,7 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     };
     const openSettingsPanel = async () => {
       if (!currentReportRole) return;
+      const owner = currentReportIdentity;
       reportDialog.classList.remove("project-picker-dialog", "startup-project-dialog", "guest-project-dialog", "startup-login-dialog");
       document.body.classList.remove("startup-project-open");
       reportDialog.classList.add("settings-panel-open");
@@ -5095,9 +5680,12 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
       document.querySelector("#report-settings").hidden = false;
       document.querySelector("#report-settings-open").classList.add("active");
       document.querySelector("#report-title").textContent = "Grundeinstellungen";
-      try { await loadStandardSettings(); await refreshSettingsSlots(); }
-      catch (error) { document.querySelector("#settings-message").textContent = error.message; renderSettingsSlots(); }
       if (!reportDialog.open) reportDialog.showModal();
+      const results = await Promise.allSettled([loadStandardSettings(), refreshSettingsSlots()]);
+      if (owner !== currentReportIdentity) return;
+      const failure = results.find(item => item.status === "rejected");
+      if (failure) document.querySelector("#settings-message").textContent = failure.reason.message;
+      renderSettingsSlots();
     };
     const pinFields = [...document.querySelectorAll("#report-pin input")];
     const focusFirstReportPin = () => {
@@ -5118,6 +5706,7 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     const readReportPin = () => pinFields.map(input => input.value).join("").toUpperCase();
     const openProjectPicker = async fromView => {
       const guest = !currentReportRole;
+      reportDialog.classList.remove("settings-panel-open");
       reportDialog.classList.add("project-picker-dialog");
       reportDialog.classList.toggle("guest-project-dialog", guest);
       reportDialog.classList.toggle("startup-project-dialog", !fromView);
@@ -5144,6 +5733,7 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
       Object.values(reportTabs).forEach(panelId => { document.querySelector(`#${panelId}`).hidden = true; });
       document.querySelector("#report-projects").hidden = false;
       document.querySelector("#project-picker-output").hidden = !fromView && !guest;
+      document.querySelector("#project-new").textContent = fromView ? "Weiter" : "Neu";
       document.querySelector("#project-output-code").textContent = configurationCode();
       document.querySelector("#project-code-message").textContent = "";
       document.querySelector("#project-save-message").textContent = "";
@@ -5151,7 +5741,23 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
       if (!guest) try { await loadProjects(); }
       catch (error) { document.querySelector("#project-code-message").textContent = error.message; }
     };
-    reportDialog.addEventListener("close", () => document.body.classList.remove("startup-project-open"));
+    reportDialog.addEventListener("cancel", event => {
+      // The intro waits for a successful login or an explicit guest start.
+      if (reportDialog.classList.contains("startup-login-dialog")) event.preventDefault();
+    });
+    reportDialog.addEventListener("keydown", event => {
+      if (event.key === "Escape" && reportDialog.classList.contains("startup-login-dialog")) event.preventDefault();
+    });
+    reportDialog.addEventListener("close", () => {
+      if (reportDialog.open) return;
+      // Successful login and guest start both remove this class before closing.
+      if (reportDialog.classList.contains("startup-login-dialog")) {
+        reportDialog.showModal();
+        return;
+      }
+      document.body.classList.remove("startup-project-open");
+      reportDialog.classList.remove("project-picker-dialog", "startup-project-dialog", "guest-project-dialog");
+    });
     pinFields.forEach((input, index) => {
       input.addEventListener("input", event => {
         event.currentTarget.value = event.currentTarget.value.slice(-1).toUpperCase();
@@ -5189,11 +5795,11 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     });
     document.querySelector("#report-close").addEventListener("click", () => { reportDialog.classList.remove("project-picker-dialog", "startup-project-dialog", "guest-project-dialog"); reportDialog.close(); });
     document.querySelector("#report-settings-open").addEventListener("click", openSettingsPanel);
-    document.querySelector("#settings-always-use").addEventListener("change", async event => {
-      const checkbox = event.currentTarget;
-      const checked = checkbox.checked;
-      try { await savePersonalSettingsPreferences(personalSettingsSlot, checked); }
-      catch (error) { checkbox.checked = !checked; document.querySelector("#settings-message").textContent = error.message; }
+    document.querySelector("#settings-always-use").addEventListener("change", event => {
+      savePersonalSettingsPreferences({ alwaysUse: event.currentTarget.checked, keepCurrentSettings: false });
+    });
+    document.querySelector("#settings-ask-again").addEventListener("click", () => {
+      savePersonalSettingsPreferences({ alwaysUse: false, keepCurrentSettings: false });
     });
     document.querySelector("#settings-input-code").addEventListener("input", event => {
       if (event.currentTarget.value.trim()) document.querySelector('input[name="settings-source"][value="code"]').checked = true;
@@ -5210,20 +5816,13 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
         const fallbackIdentity = reportIdentities[session.reporter] || { person: session.reporter || "Reporter", work: session.reporter || "Reporter" };
         const identity = { person: session.personName || fallbackIdentity.person, work: session.workName || fallbackIdentity.work };
         currentReportIdentity = identity;
+        resetAccountSettings();
         try { await loadStandardSettings(); }
         catch (error) { /* Die Anmeldung bleibt auch bei gestörtem öffentlichen Standard erreichbar. */ }
         await refreshSettingsSlots();
-        const ownSettings = selectedPersonalSettings();
-        if (ownSettings) {
-          if (startupPending || alwaysUsePersonalSettings) applySettingsSnapshot(ownSettings);
-          else if (personalSettingsDiffer(ownSettings)) {
-            const decision = await askPersonalSettingsOnLogin();
-            if (decision.own) {
-              applySettingsSnapshot(ownSettings);
-              if (decision.remember) await savePersonalSettingsPreferences(personalSettingsSlot, true);
-            }
-          }
-        }
+        if (currentReportIdentity !== identity) return;
+        await applyLoginSettings(startupPending && !projectSettingsSnapshot);
+        if (currentReportIdentity !== identity) return;
         document.querySelector("#report-session-person").textContent = identity.person;
         document.querySelector("#report-session-work").textContent = `(${identity.work})`;
         document.querySelector("#report-subject-field").hidden = currentReportRole !== "Admin";
@@ -5249,11 +5848,13 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
           reportDialog.close();
           await startSimpleAppIntro();
           startupPending = false;
-          await openProjectPicker(false);
+          if (!projectSettingsSnapshot) await openProjectPicker(false);
         } else {
+          document.querySelector("#report-title").textContent = "Meldebuch";
           document.querySelector("#report-book").hidden = false;
           document.querySelector("#report-book-open").classList.add("active");
-          await loadReports();
+          try { await loadReports(); }
+          catch (error) { document.querySelector("#report-form-message").textContent = error.message; }
         }
     };
     document.querySelector("#report-login").addEventListener("submit", async event => {
@@ -5292,6 +5893,7 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
       const token = reportSessionToken;
       clearReportSession();
       reportPin = ""; reportAuthMethod = ""; currentReportRole = ""; currentReportIdentity = null;
+      document.querySelectorAll(".project-name-dialog[open], .project-action-dialog[open]").forEach(dialog => dialog.close(""));
       clearTimeout(waveSaveTimer);
       syncWaveControls();
       if (token && !expired) fetch(`${reportApiUrl}/session/logout`, { method: "POST", headers: { "Content-Type": "application/json", "X-Report-Session": token }, body: "{}", keepalive: true }).catch(() => {});
@@ -5308,7 +5910,9 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
       document.querySelector("#report-title").textContent = "Info";
       document.querySelector("#report-logout").hidden = true;
       document.querySelector("#save-project").hidden = true;
-      document.querySelector("#project-picker-toggle").hidden = true;
+      document.querySelector("#project-picker-toggle").hidden = startupPending;
+      document.querySelector("#report-project-list").replaceChildren();
+      document.querySelector("#project-input-code").value = "";
       document.querySelector("#report-login").hidden = false;
       document.querySelector("#guest-default-settings").hidden = false;
       reportDialog.classList.remove("settings-panel-open", "project-picker-dialog", "startup-project-dialog", "guest-project-dialog");
@@ -5335,15 +5939,16 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     });
     document.querySelector("#report-developer-open").addEventListener("click", async () => {
       if (!toggleReportTab(document.querySelector("#report-developer-open"))) return;
-      document.querySelector("#report-developer-note").textContent = currentReportRole === "Admin"
-        ? "Sichtbarkeit und Aktivzustand getrennt für Mobil & App und Desktop festlegen."
-        : "Diese Einstellungen können nur von einem Admin verändert werden.";
-      document.querySelector("#report-developer-message").textContent = "";
+      document.querySelector("#report-developer-note").textContent =
+        "Die Fensterbreite beim Seitenstart bestimmt die Spalte, auch in Apps. " +
+        (currentReportRole === "Admin" ? "Der rote Schalter bestimmt die Sichtbarkeit. Änderungen gelten für alle."
+          : "Nur Admins können diese Vorgaben ändern.");
+      const message = document.querySelector("#report-developer-message");
       try {
-        publicDeveloperSettingsPromise = null;
-        await fetchDeveloperSettings();
-        renderDeveloperSettings(currentReportRole !== "Admin");
-      } catch (error) { document.querySelector("#report-developer-message").textContent = error.message; }
+        if (developerSettingsLoaded) renderDeveloperSettings(currentReportRole !== "Admin");
+        else document.querySelector("#report-developer-list").replaceChildren();
+        if (developerSaveTimer === null) await refreshDeveloperSettings(true);
+      } catch (error) { message.textContent = error.message; }
     });
     document.querySelector("#report-app-open").addEventListener("click", () => {
       if (!toggleReportTab(document.querySelector("#report-app-open"))) return;
@@ -5374,11 +5979,10 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     });
     document.querySelector("#notification-interval-fast").addEventListener("change", saveNotificationInterval);
     document.querySelectorAll("#report-app [data-helper-feature] .helper-feature-toggle input").forEach(input => input.addEventListener("change", event => {
-      if (currentReportRole !== "Admin") return;
+      if (currentReportRole !== "Admin" || !developerSettingsLoaded) return;
       const key = event.currentTarget.closest("[data-helper-feature]").dataset.helperFeature;
       const enabled = event.currentTarget.checked;
       ["mobile", "desktop"].forEach(platform => { developerSettings[platform][key] = { visible: false, value: enabled }; });
-      localStorage.setItem("helper-feature-access", JSON.stringify(Object.fromEntries(["helperAndroidAccess", "helperMacAccess", "helperIntroAccess"].map(feature => [feature, helperFeatureEnabled(feature)]))));
       applyHelperFeatureAccess();
       saveDeveloperSettings();
     }));
@@ -5404,44 +6008,45 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
         reportDialog.close();
       } catch (error) { message.textContent = error.message; }
     });
+    document.querySelectorAll(".project-name-dialog [data-cancel]").forEach(button => {
+      button.addEventListener("click", () => button.closest("dialog").close(""));
+    });
     document.querySelector("#project-new").addEventListener("click", () => { reportDialog.classList.remove("project-picker-dialog", "startup-project-dialog", "guest-project-dialog"); reportDialog.close(); });
     document.querySelector("#project-copy").addEventListener("click", async () => {
       await navigator.clipboard.writeText(document.querySelector("#project-output-code").textContent);
       document.querySelector("#project-save-message").textContent = "Code kopiert.";
     });
-    document.querySelector("#project-save").addEventListener("click", async event => {
+    const handleProjectSave = async event => {
+      const owner = currentReportIdentity;
       const button = event.currentTarget;
-      const message = document.querySelector("#project-save-message");
+      const inPicker = button.id === "project-save";
+      const message = inPicker ? document.querySelector("#project-save-message") : els.exportMessage;
+      message.textContent = "";
       button.disabled = true;
       try {
         const selection = await askProjectName();
-        if (selection === null) return;
-        const saved = await saveCurrentProject(selection.name, selection.slot, selection.projects);
-        if (saved) { savedProjectConfiguration = saved; message.textContent = "Projekt zentral gespeichert."; await loadProjects(); }
-        else message.textContent = "Speichern abgebrochen.";
+        if (owner !== currentReportIdentity) return;
+        const saved = selection && await saveCurrentProject(selection.name, selection.slot, selection.projects);
+        if (owner !== currentReportIdentity) return;
+        if (!saved) {
+          message.textContent = "Speichern abgebrochen.";
+          return;
+        }
+        savedProjectConfiguration = saved;
+        message.textContent = "Projekt zentral gespeichert.";
+        if (inPicker) await loadProjects();
       }
-      catch (error) { message.textContent = error.message; }
+      catch (error) { if (owner === currentReportIdentity) message.textContent = error.message; }
       finally { button.disabled = false; }
-    });
+    };
+    document.querySelector("#project-save").addEventListener("click", handleProjectSave);
+    document.querySelector("#save-project").addEventListener("click", handleProjectSave);
     document.querySelector("#start-without-login").addEventListener("click", async () => {
       reportDialog.classList.remove("startup-login-dialog");
       reportDialog.close();
       startupPending = false;
       await startSimpleAppIntro();
       document.querySelector("#project-picker-toggle").hidden = false;
-    });
-    document.querySelector("#save-project").addEventListener("click", async () => {
-      const button = document.querySelector("#save-project");
-      button.disabled = true;
-      try {
-        const selection = await askProjectName();
-        if (selection === null) return;
-        const saved = await saveCurrentProject(selection.name, selection.slot, selection.projects);
-        if (saved) { savedProjectConfiguration = saved; els.exportMessage.textContent = "Projekt zentral gespeichert."; }
-        else els.exportMessage.textContent = "Speichern abgebrochen.";
-      }
-      catch (error) { els.exportMessage.textContent = error.message; }
-      finally { button.disabled = false; }
     });
     document.querySelector("#report-account-form").addEventListener("submit", async event => {
       event.preventDefault();
@@ -5516,6 +6121,8 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     document.querySelector("#hide-empty-clusters").addEventListener("change", event => setHideEmptyClusters(event.currentTarget.checked));
     document.querySelector("#preview-hide-empty-clusters").addEventListener("change", event => setHideEmptyClusters(event.currentTarget.checked));
     exportFormat.addEventListener("change", event => {
+      updateConfigurationCode();
+      scheduleOpenPreviewRefresh();
       updateA4Controls();
       updateExportSummary();
     });
@@ -5530,16 +6137,8 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     document.querySelector("#preview-a4-format").addEventListener("click", cycleA4DiagramFormat);
     document.querySelector("#preview-bar-width").addEventListener("click", cycleOutputBarWidth);
     document.querySelector("#preview-download").addEventListener("click", () => document.querySelector("#export-file").click());
-    document.querySelector("#preview-copy-link").addEventListener("click", async () => {
-      const message = document.querySelector("#preview-action-message");
-      try { await navigator.clipboard.writeText(configurationShareUrl()); message.textContent = "Link kopiert."; }
-      catch (error) { message.textContent = "Link konnte nicht kopiert werden."; }
-    });
-    document.querySelector("#preview-copy-view-link").addEventListener("click", async () => {
-      const message = document.querySelector("#preview-action-message");
-      try { await navigator.clipboard.writeText(previewOnlyShareUrl()); message.textContent = "Vorschau-Link kopiert."; }
-      catch (error) { message.textContent = "Vorschau-Link konnte nicht kopiert werden."; }
-    });
+    document.querySelector("#preview-copy-link").addEventListener("click", () => copyPreviewLink(false));
+    document.querySelector("#preview-copy-view-link").addEventListener("click", () => copyPreviewLink(true));
     document.querySelector("#copy-config-link").addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(configurationShareUrl());
@@ -5551,7 +6150,12 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
     document.querySelector("#export-file").addEventListener("click", () => {
       const format = exportFormat.value;
       const operation = exportA4(format);
-      operation.catch(error => { els.exportMessage.textContent = `Export fehlgeschlagen: ${error.message}`; });
+      operation.then(() => {
+        if (els.previewDialog.open) previewMessage(els.exportMessage.textContent);
+      }).catch(error => {
+        els.exportMessage.textContent = "Export fehlgeschlagen. " + error.message;
+        if (els.previewDialog.open) previewMessage(els.exportMessage.textContent, true);
+      });
     });
     const restoreReportSession = async () => {
       let stored;
@@ -5566,7 +6170,9 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
       if (!mayRestoreReportSession(stored)) {
         if (stored?.token && reportApiUrl) navigator.sendBeacon?.(`${reportApiUrl}/session/logout`, new Blob([JSON.stringify({ token: stored.token })], { type: "text/plain" }));
         clearReportSession();
-        document.querySelector("#report-login-message").textContent = "15 Minuten ohne Aktion. Bitte neu anmelden.";
+        if (storedReportSessionIdleMs(stored) >= REPORT_SESSION_IDLE_MS) {
+          document.querySelector("#report-login-message").textContent = "15 Minuten ohne Aktion. Bitte neu anmelden.";
+        }
         return false;
       }
       reportSessionToken = stored.token;
@@ -5583,7 +6189,9 @@ Promise.all([fetchLatestData(), fetchDeveloperSettings(), fetchWaveSettings()])
         return false;
       }
     };
-    window.addEventListener("resize", () => render(false));
+    window.addEventListener("resize", () => {
+      if (!document.body.classList.contains("preview-split-active")) render(false, false, true);
+    });
     let perspectiveFrame = 0;
     els.scroll.addEventListener("scroll", () => {
       if (!state.perspective?.floorLines.length && !state.perspective?.bars.length) return;
